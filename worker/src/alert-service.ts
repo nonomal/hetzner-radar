@@ -7,6 +7,7 @@
 
 import type { AlertInfo, MatchedAuction, AlertNotification } from './notifications/notification-channel';
 import { AlertNotificationService } from './notifications/alert-notification-service';
+import { MATCH_ALERTS_SQL, HETZNER_IPV4_COST_CENTS } from './alert-matching-sql';
 
 export interface AlertServiceConfig {
 	db: D1Database;
@@ -21,22 +22,25 @@ export interface ProcessedAlert {
 	error?: string;
 }
 
+// Field names mirror the column aliases of MATCH_ALERTS_SQL
 interface MatchedAlertData {
 	alert_id: number;
-	alert_name: string;
-	alert_filter: string;
-	alert_price: number;
-	alert_vat_rate: number;
-	alert_user_id: string;
-	alert_includes_ipv4_cost: boolean;
-	alert_email: string | null;
-	alert_discord_webhook_url: string | null;
-	alert_email_notifications: boolean;
-	alert_discord_notifications: boolean;
-	alert_created_at: string;
+	name: string;
+	filter: string;
+	price: number;
+	vat_rate: number;
+	user_id: string;
+	includes_ipv4_cost: boolean;
+	email: string | null;
+	discord_webhook_url: string | null;
+	webhook_url: string | null;
+	email_notifications: boolean;
+	discord_notifications: boolean;
+	webhook_notifications: boolean;
+	created_at: string;
 	auction_id: number;
 	auction_price: number;
-	auction_seen: string;
+	seen: string;
 }
 
 export class AlertService {
@@ -45,192 +49,14 @@ export class AlertService {
 	private doId: string;
 
 	// Constants
-	private readonly HETZNER_IPV4_COST_CENTS = 119; // €1.19 in cents
+	private readonly HETZNER_IPV4_COST_CENTS = HETZNER_IPV4_COST_CENTS;
 
-	// SQL queries
-	private readonly MATCH_ALERTS_SQL = `
-		WITH ConfigWithDriveStats AS (
-			SELECT
-				c.*,
-				-- Compute min and max for HDD drives
-				(SELECT MIN(value) FROM json_each(c.hdd_drives)) AS min_hdd_drive,
-				(SELECT MAX(value) FROM json_each(c.hdd_drives)) AS max_hdd_drive,
-
-				-- Compute min and max for NVMe drives
-				(SELECT MIN(value) FROM json_each(c.nvme_drives)) AS min_nvme_drive,
-				(SELECT MAX(value) FROM json_each(c.nvme_drives)) AS max_nvme_drive,
-
-				-- Compute min and max for SATA drives
-				(SELECT MIN(value) FROM json_each(c.sata_drives)) AS min_sata_drive,
-				(SELECT MAX(value) FROM json_each(c.sata_drives)) AS max_sata_drive
-			FROM
-				current_auctions c
-			WHERE
-				1=1
-		)
-
-		SELECT 
-			pa.id AS alert_id,
-			pa.name,
-			pa.price,
-			pa.vat_rate,
-			pa.user_id,
-			pa.includes_ipv4_cost,
-			pa.email_notifications,
-			pa.discord_notifications,
-			user.email,
-			user.discord_webhook_url,
-			pa.created_at,
-			pa.filter,
-			c.id AS auction_id,
-			c.price AS auction_price,
-			c.seen
-		FROM
-			price_alert pa
-		JOIN
-			ConfigWithDriveStats c
-		ON
-			1 = 1  -- Cross join; all filtering is handled in WHERE
-		INNER JOIN
-			user
-		ON
-			pa.user_id = user.id
-		WHERE
-			-- Price Conditions
-			pa.price >= (c.price + (CASE WHEN pa.includes_ipv4_cost = 1 THEN ${this.HETZNER_IPV4_COST_CENTS / 100} ELSE 0 END)) * (1 + pa.vat_rate / 100.0)
-
-			-- Location Conditions: ORed appropriately
-			AND (
-				(
-					json_extract(pa.filter, '$.locationGermany') = 1
-					AND c.location = 'Germany'
-				)
-				OR
-				(
-					json_extract(pa.filter, '$.locationFinland') = 1
-					AND c.location = 'Finland'
-				)
-			)
-
-			-- CPU Count
-			AND c.cpu_count >= json_extract(pa.filter, '$.cpuCount')
-
-			-- CPU Vendor Conditions: ORed appropriately
-			AND (
-				(
-					json_extract(pa.filter, '$.cpuIntel') = 1
-					AND c.cpu_vendor = 'Intel'
-				)
-				OR
-				(
-					json_extract(pa.filter, '$.cpuAMD') = 1
-					AND c.cpu_vendor = 'AMD'
-				)
-			)
-
-			-- RAM Internal Size (log2 transformation)
-			AND (
-				json_extract(pa.filter, '$.ramInternalSize[0]') <= (ln(c.ram_size) / ln(2))
-				AND (ln(c.ram_size) / ln(2)) <= json_extract(pa.filter, '$.ramInternalSize[1]')
-			)
-
-			-- NVMe SSD Count
-			AND c.nvme_count BETWEEN json_extract(pa.filter, '$.ssdNvmeCount[0]') AND json_extract(pa.filter, '$.ssdNvmeCount[1]')
-
-			-- NVMe SSD Internal Size
-			AND (
-				json_extract(pa.filter, '$.ssdNvmeCount[0]') = 0
-				OR (
-					json_extract(pa.filter, '$.ssdNvmeInternalSize[0]') <=
-						COALESCE(FLOOR(c.min_nvme_drive / 250.0), 0)
-					AND
-						(FLOOR(c.max_nvme_drive / 250.0) + CASE WHEN (c.max_nvme_drive / 250.0) > FLOOR(c.max_nvme_drive / 250.0) THEN 1 ELSE 0 END)
-						<= json_extract(pa.filter, '$.ssdNvmeInternalSize[1]')
-				)
-			)
-
-			-- SATA SSD Count
-			AND c.sata_count BETWEEN json_extract(pa.filter, '$.ssdSataCount[0]') AND json_extract(pa.filter, '$.ssdSataCount[1]')
-
-			-- SATA SSD Internal Size
-			AND (
-				json_extract(pa.filter, '$.ssdSataCount[0]') = 0
-				OR (
-					json_extract(pa.filter, '$.ssdSataInternalSize[0]') <=
-						COALESCE(FLOOR(c.min_sata_drive / 250.0), 0)
-					AND
-						(FLOOR(c.max_sata_drive / 250.0) + CASE WHEN (c.max_sata_drive / 250.0) > FLOOR(c.max_sata_drive / 250.0) THEN 1 ELSE 0 END)
-						<= json_extract(pa.filter, '$.ssdSataInternalSize[1]')
-				)
-			)
-
-			-- HDD Count
-			AND c.hdd_count BETWEEN json_extract(pa.filter, '$.hddCount[0]') AND json_extract(pa.filter, '$.hddCount[1]')
-
-			-- HDD Internal Size
-			AND (
-				json_extract(pa.filter, '$.hddCount[0]') = 0
-				OR (
-					json_extract(pa.filter, '$.hddInternalSize[0]') <=
-						COALESCE(FLOOR(c.min_hdd_drive / 500.0), 0)
-					AND
-						(FLOOR(c.max_hdd_drive / 500.0) + CASE WHEN (c.max_hdd_drive / 500.0) > FLOOR(c.max_hdd_drive / 500.0) THEN 1 ELSE 0 END)
-						<= json_extract(pa.filter, '$.hddInternalSize[1]')
-				)
-			)
-
-			-- Selected Datacenters
-			AND (
-				json_type(pa.filter, '$.selectedDatacenters') = 'null'
-				OR json_array_length(json_extract(pa.filter, '$.selectedDatacenters')) = 0
-				OR c.datacenter IN (
-					SELECT value FROM json_each(pa.filter, '$.selectedDatacenters')
-				)
-			)
-
-			-- Selected CPU Models
-			AND (
-				json_type(pa.filter, '$.selectedCpuModels') = 'null'
-				OR json_array_length(json_extract(pa.filter, '$.selectedCpuModels')) = 0
-				OR c.cpu IN (
-					SELECT value FROM json_each(pa.filter, '$.selectedCpuModels')
-				)
-			)
-
-			-- Extras: ECC
-			AND (
-				json_type(pa.filter, '$.extrasECC') = 'null'
-				OR json_extract(pa.filter, '$.extrasECC') = c.is_ecc
-			)
-
-			-- Extras: INIC
-			AND (
-				json_type(pa.filter, '$.extrasINIC') = 'null'
-				OR json_extract(pa.filter, '$.extrasINIC') = c.with_inic
-			)
-
-			-- Extras: HWR
-			AND (
-				json_type(pa.filter, '$.extrasHWR') = 'null'
-				OR json_extract(pa.filter, '$.extrasHWR') = c.with_hwr
-			)
-
-			-- Extras: GPU
-			AND (
-				json_type(pa.filter, '$.extrasGPU') = 'null'
-				OR json_extract(pa.filter, '$.extrasGPU') = c.with_gpu
-			)
-
-			-- Extras: RPS
-			AND (
-				json_type(pa.filter, '$.extrasRPS') = 'null'
-				OR json_extract(pa.filter, '$.extrasRPS') = c.with_rps
-			)
-	`;
+	// SQL queries — see ./alert-matching-sql.ts
+	private readonly MATCH_ALERTS_SQL = MATCH_ALERTS_SQL;
 
 	private readonly ALERT_HISTORY_INSERT_SQL = `
-		INSERT INTO price_alert_history (id, name, filter, price, vat_rate, trigger_price, user_id, created_at, triggered_at, email_notifications, discord_notifications)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, current_timestamp, ?, ?)
+		INSERT INTO price_alert_history (id, name, filter, price, vat_rate, trigger_price, user_id, created_at, triggered_at, email_notifications, discord_notifications, webhook_notifications)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, current_timestamp, ?, ?, ?)
 	`;
 
 	private readonly ALERT_DELETE_SQL = `DELETE FROM price_alert WHERE id = ?`;
@@ -303,8 +129,10 @@ export class AlertService {
 	 */
 	private async findMatchingAlerts(): Promise<MatchedAlertData[]> {
 		const matchStmt = this.db.prepare(this.MATCH_ALERTS_SQL);
-		const result = await matchStmt.all();
-		return result.results as MatchedAlertData[];
+		// Parameterize the row type rather than casting the result — the cast from
+		// Record<string, unknown>[] was not a legal narrowing.
+		const result = await matchStmt.all<MatchedAlertData>();
+		return result.results;
 	}
 
 	/**
@@ -317,7 +145,7 @@ export class AlertService {
 			matchedAuctions: MatchedAuction[];
 		}
 	> {
-		const alertMap = new Map();
+		const alertMap = new Map<number, { alertInfo: AlertInfo; matchedAuctions: MatchedAuction[] }>();
 
 		for (const match of matchedAlerts) {
 			if (!alertMap.has(match.alert_id)) {
@@ -332,8 +160,10 @@ export class AlertService {
 						includes_ipv4_cost: match.includes_ipv4_cost,
 						email: match.email,
 						discord_webhook_url: match.discord_webhook_url,
+						webhook_url: match.webhook_url,
 						email_notifications: match.email_notifications,
 						discord_notifications: match.discord_notifications,
+						webhook_notifications: match.webhook_notifications,
 						created_at: match.created_at,
 					},
 					matchedAuctions: [],
@@ -341,7 +171,7 @@ export class AlertService {
 			}
 
 			// Add this auction to the alert's matched auctions
-			alertMap.get(match.alert_id).matchedAuctions.push({
+			alertMap.get(match.alert_id)!.matchedAuctions.push({
 				auction_id: match.auction_id,
 				price: match.auction_price,
 				seen: match.seen,
@@ -421,6 +251,7 @@ export class AlertService {
 				alertInfo.created_at,
 				alertInfo.email_notifications ?? true,
 				alertInfo.discord_notifications ?? false,
+				alertInfo.webhook_notifications ?? false,
 			),
 		);
 

@@ -6,6 +6,11 @@ interface HistoricalAvailabilityOptions {
   endDate: string;
   serverTypeId?: number;
   locationId?: number;
+  /**
+   * Still accepted from callers, but the worker ignores it: the underlying
+   * dataset stores availability *transitions*, and bucketing them loses the
+   * ordering needed to reconstruct the state over time.
+   */
   granularity?: "hour" | "day" | "week";
 }
 
@@ -17,10 +22,7 @@ export const GET: RequestHandler = async ({ url, platform }) => {
     const serverTypeId = url.searchParams.get("serverTypeId");
     const locationId = url.searchParams.get("locationId");
     const granularity = url.searchParams.get("granularity") as
-      | "hour"
-      | "day"
-      | "week"
-      | null;
+      "hour" | "day" | "week" | null;
 
     // Validate required parameters
     if (!startDate || !endDate) {
@@ -53,7 +55,10 @@ export const GET: RequestHandler = async ({ url, platform }) => {
     }
 
     // Check for worker binding
-    if (!platform?.env?.RADAR_WORKER) {
+    const env = platform?.env;
+    const radarWorker = env?.RADAR_WORKER;
+
+    if (!radarWorker) {
       console.error("[cloud-status/history] RADAR_WORKER binding not found");
       return json(
         { error: "Cloud status service is not available" },
@@ -87,12 +92,9 @@ export const GET: RequestHandler = async ({ url, platform }) => {
     }
 
     // Call the worker RPC method
-    console.log(
-      "[cloud-status/history] Fetching historical availability:",
+    const historicalData = (await radarWorker.getHistoricalAvailability(
       options,
-    );
-    const historicalData =
-      await platform.env.RADAR_WORKER.getHistoricalAvailability(options);
+    )) as Record<string, unknown>;
 
     // Return the data
     return json({

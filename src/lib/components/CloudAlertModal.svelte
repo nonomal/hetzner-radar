@@ -18,18 +18,31 @@
 	import { addToast } from '$lib/stores/toast';
 	import { invalidateAll } from '$app/navigation';
 	import { createEventDispatcher } from 'svelte';
+	import type { CloudAvailabilityAlert } from '$lib/api/backend/cloud-alerts';
+
+	type Option = { value: number; name: string };
 
 	let {
 		open = $bindable(false),
 		alert = null,
 		serverTypeOptions = [],
-		locationOptions = []
+		locationOptions = [],
+		user = null
 	}: {
 		open: boolean;
-		alert: unknown | null;
-		serverTypeOptions: Array<{ value: number; name: string }>;
-		locationOptions: Array<{ value: number; name: string }>;
+		alert: CloudAvailabilityAlert | null;
+		serverTypeOptions: Option[];
+		locationOptions: Option[];
+		user?: {
+			discord_webhook_url?: string | null;
+			webhook_url?: string | null;
+		} | null;
 	} = $props();
+
+	// Channels are configurable in Settings; when we know the user has no URL
+	// for a channel we disable its toggle and point at Settings instead.
+	const discordConfigured = $derived(user === null || !!user.discord_webhook_url);
+	const webhookConfigured = $derived(user === null || !!user.webhook_url);
 
 	const dispatch = createEventDispatcher();
 
@@ -40,6 +53,7 @@
 	let alertOn: 'available' | 'unavailable' | 'both' = $state('available');
 	let emailNotifications = $state(true);
 	let discordNotifications = $state(false);
+	let webhookNotifications = $state(false);
 	let isSubmitting = $state(false);
 	let serverTypeSearchTerm = $state('');
 
@@ -70,7 +84,7 @@
 		alertName.trim().length > 0 &&
 			selectedServerTypeIds.length > 0 &&
 			selectedLocationIds.length > 0 &&
-			(emailNotifications || discordNotifications)
+			(emailNotifications || discordNotifications || webhookNotifications)
 	);
 
 	// Update form when alert changes (for editing)
@@ -81,7 +95,8 @@
 			selectedLocationIds = [...alert.location_ids];
 			alertOn = alert.alert_on;
 			emailNotifications = alert.email_notifications;
-			discordNotifications = alert.discord_notifications;
+			discordNotifications = alert.discord_notifications && discordConfigured;
+			webhookNotifications = alert.webhook_notifications && webhookConfigured;
 		} else {
 			resetForm();
 		}
@@ -94,6 +109,7 @@
 		alertOn = 'available';
 		emailNotifications = true;
 		discordNotifications = false;
+		webhookNotifications = false;
 	}
 
 	async function handleSubmit() {
@@ -111,7 +127,7 @@
 			return;
 		}
 
-		if (!emailNotifications && !discordNotifications) {
+		if (!emailNotifications && !discordNotifications && !webhookNotifications) {
 			addToast({
 				message: 'Please select at least one notification method',
 				type: 'error',
@@ -123,8 +139,9 @@
 
 		isSubmitting = true;
 		try {
-			const url = alert ? `/cloud-alerts/${alert.id}` : '/cloud-alerts';
-			const method = alert ? 'PATCH' : 'POST';
+			const existingAlert = alert;
+			const url = existingAlert ? `/cloud-alerts/${existingAlert.id}` : '/cloud-alerts';
+			const method = existingAlert ? 'PATCH' : 'POST';
 
 			const response = await fetch(url, {
 				method,
@@ -135,7 +152,8 @@
 					locationIds: selectedLocationIds,
 					alertOn,
 					emailNotifications,
-					discordNotifications
+					discordNotifications,
+					webhookNotifications
 				})
 			});
 
@@ -143,7 +161,7 @@
 
 			if (response.ok) {
 				addToast({
-					message: alert ? 'Cloud alert updated successfully' : 'Cloud alert created successfully',
+					message: existingAlert ? 'Cloud alert updated successfully' : 'Cloud alert created successfully',
 					type: 'success',
 					dismissible: true,
 					timeout: 3000
@@ -220,10 +238,15 @@
 						/>
 					</div>
 					{#each filteredServerTypes as type (type.value)}
-						<li class="rounded p-2 hover:bg-gray-100 dark:hover:bg-gray-600">
+						<li class="rounded-sm p-2 hover:bg-gray-100 dark:hover:bg-gray-600">
 							<Checkbox
 								checked={type.checked}
-								on:change={(e) => updateSelectedServerTypes(type.value, e.target.checked)}
+								onchange={(event) =>
+									updateSelectedServerTypes(
+										type.value,
+										(event.currentTarget as HTMLInputElement).checked
+									)
+								}
 							>
 								{type.name}
 							</Checkbox>
@@ -277,7 +300,7 @@
 			</Label>
 			<div class="space-y-2">
 				<Label
-					class="flex items-center space-x-2 rounded border border-gray-200 p-2 dark:border-gray-600"
+					class="flex items-center space-x-2 rounded-sm border border-gray-200 p-2 dark:border-gray-600"
 				>
 					<Toggle bind:checked={emailNotifications} class="text-orange-500 focus:ring-orange-500" />
 					<div class="flex flex-1 items-center space-x-2">
@@ -291,10 +314,13 @@
 					</div>
 				</Label>
 				<Label
-					class="flex items-center space-x-2 rounded border border-gray-200 p-2 dark:border-gray-600"
+					class="flex items-center space-x-2 rounded-sm border border-gray-200 p-2 dark:border-gray-600 {!discordConfigured
+						? 'opacity-60'
+						: ''}"
 				>
 					<Toggle
 						bind:checked={discordNotifications}
+						disabled={!discordConfigured}
 						class="text-indigo-500 focus:ring-indigo-500"
 					/>
 					<div class="flex flex-1 items-center space-x-2">
@@ -302,16 +328,50 @@
 						<div>
 							<div class="text-sm font-medium text-gray-900 dark:text-white">Discord</div>
 							<div class="text-xs text-gray-500 dark:text-gray-400">
-								Receive rich notifications in Discord
+								{#if discordConfigured}
+									Receive rich notifications in Discord
+								{:else}
+									Set up your Discord webhook in <a
+										href="/settings"
+										class="text-orange-500 underline hover:text-orange-600">Settings</a
+									> first
+								{/if}
+							</div>
+						</div>
+					</div>
+				</Label>
+				<Label
+					class="flex items-center space-x-2 rounded-sm border border-gray-200 p-2 dark:border-gray-600 {!webhookConfigured
+						? 'opacity-60'
+						: ''}"
+				>
+					<Toggle
+						bind:checked={webhookNotifications}
+						disabled={!webhookConfigured}
+						class="text-teal-500 focus:ring-teal-500"
+					/>
+					<div class="flex flex-1 items-center space-x-2">
+						<InfoCircleSolid class="h-4 w-4 text-teal-500" />
+						<div>
+							<div class="text-sm font-medium text-gray-900 dark:text-white">Webhook</div>
+							<div class="text-xs text-gray-500 dark:text-gray-400">
+								{#if webhookConfigured}
+									Send a JSON payload to your own endpoint
+								{:else}
+									Set up your webhook endpoint in <a
+										href="/settings"
+										class="text-orange-500 underline hover:text-orange-600">Settings</a
+									> first
+								{/if}
 							</div>
 						</div>
 					</div>
 				</Label>
 			</div>
 
-			{#if !emailNotifications && !discordNotifications}
+			{#if !emailNotifications && !discordNotifications && !webhookNotifications}
 				<div
-					class="rounded border border-red-200 bg-red-50 p-2 dark:border-red-700 dark:bg-red-900/20"
+					class="rounded-sm border border-red-200 bg-red-50 p-2 dark:border-red-700 dark:bg-red-900/20"
 				>
 					<p class="text-xs text-red-900 dark:text-red-100">
 						Please select at least one notification method.
@@ -322,7 +382,7 @@
 
 		<!-- Action Buttons -->
 		<div class="flex justify-end space-x-2 pt-2">
-			<Button type="button" color="alternative" size="sm" on:click={handleCancel}>Cancel</Button>
+			<Button type="button" color="alternative" size="sm" onclick={handleCancel}>Cancel</Button>
 			<Button type="submit" color="primary" size="sm" disabled={isSubmitting || !isFormValid}>
 				{#if isSubmitting}
 					<Spinner size="4" class="ms-0 me-1" /> Saving

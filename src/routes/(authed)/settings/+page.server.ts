@@ -1,21 +1,26 @@
 import {
-  SESSION_COOKIE_NAME,
-  invalidateSession,
-} from "$lib/api/backend/session";
-import { createBlankSessionCookie } from "$lib/cookie";
+  getConnectedApps,
+  revokeConnectedApp,
+} from "$lib/api/backend/connected-apps";
+import { SESSION_COOKIE_NAME } from "$lib/api/backend/session";
+import { getAuth } from "$lib/server/auth";
 import { sendMail } from "$lib/mail";
-import { redirect, error } from "@sveltejs/kit";
+import { fail, redirect, error } from "@sveltejs/kit";
 import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
   getUser,
   updateUserDiscordWebhook,
   updateUserNotificationPreferences,
+  updateUserWebhookUrl,
   validateDiscordWebhookUrl,
+  validateWebhookUrl,
   type UserNotificationPreferences,
 } from "$lib/api/backend/user";
 import {
   sendDiscordNotification,
   createTestDiscordEmbed,
 } from "$lib/api/backend/discord";
+import { sendTestWebhookNotification } from "$lib/api/backend/webhook";
 import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async (event) => {
@@ -23,7 +28,8 @@ export const load: PageServerLoad = async (event) => {
     throw redirect(302, "/auth/login");
   }
 
-  const db = event.platform?.env.DB;
+  const env = event.platform?.env;
+  const db = env?.DB;
   if (!db) {
     throw error(500, { message: "Database connection error." });
   }
@@ -37,108 +43,107 @@ export const load: PageServerLoad = async (event) => {
     user: {
       email: user.email,
       discord_webhook_url: user.discord_webhook_url,
-      notification_preferences: user.notification_preferences || {
-        email: true,
-        discord: false,
-      },
+      webhook_url: user.webhook_url,
+      notification_preferences:
+        user.notification_preferences || DEFAULT_NOTIFICATION_PREFERENCES,
     },
+    connectedApps: await getConnectedApps(db, event.locals.user.id.toString()),
   };
 };
 
-export const actions: Actions = {
-  updateDiscordWebhook: async (event) => {
-    if (!event.locals.user) {
-      return error(401, { message: "Authentication required." });
-    }
-
-    const db = event.platform?.env.DB;
-    if (!db) {
-      return error(500, { message: "Database connection error." });
-    }
-
-    const formData = await event.request.formData();
-    const webhookUrl = formData.get("discord_webhook_url") as string;
-
-    if (webhookUrl && !validateDiscordWebhookUrl(webhookUrl)) {
-      return {
-        success: false,
-        error:
-          "Invalid Discord webhook URL. Please provide a valid Discord webhook URL.",
-      };
-    }
-
-    try {
-      await updateUserDiscordWebhook(
-        db,
-        event.locals.user.id.toString(),
-        webhookUrl || null,
-      );
-      return {
-        success: true,
-        message: "Discord webhook updated successfully.",
-      };
-    } catch (err) {
-      console.error("Error updating Discord webhook:", err);
-      return {
-        success: false,
-        error: "Failed to update Discord webhook. Please try again.",
-      };
-    }
+/**
+ * Shared handler for the per-channel notification forms: persists the
+ * channel's endpoint URL and its enabled flag in one submit. The channel is
+ * only marked enabled when a URL is present.
+ */
+async function updateChannelSettings(
+  event: Parameters<NonNullable<Actions[string]>>[0],
+  channel: {
+    label: string;
+    prefKey: "discord" | "webhook";
+    urlField: string;
+    enabledField: string;
+    validate: (url: string) => boolean;
+    invalidMessage: string;
+    persistUrl: typeof updateUserWebhookUrl;
   },
+) {
+  if (!event.locals.user) {
+    return error(401, { message: "Authentication required." });
+  }
 
-  updateNotificationPreferences: async (event) => {
-    if (!event.locals.user) {
-      return error(401, { message: "Authentication required." });
-    }
+  const env = event.platform?.env;
+  const db = env?.DB;
+  if (!db) {
+    return error(500, { message: "Database connection error." });
+  }
 
-    const db = event.platform?.env.DB;
-    if (!db) {
-      return error(500, { message: "Database connection error." });
-    }
+  const formData = await event.request.formData();
+  const url = (formData.get(channel.urlField) as string) || "";
+  const enabled = formData.get(channel.enabledField) === "on";
 
-    const formData = await event.request.formData();
-    // Email is always enabled as mandatory fallback - ignore form input
-    const discordEnabled = formData.get("discord_notifications") === "on";
+  if (url && !channel.validate(url)) {
+    return { success: false, error: channel.invalidMessage };
+  }
 
+  const userId = event.locals.user.id.toString();
+
+  try {
+    await channel.persistUrl(db, userId, url || null);
+
+    const user = await getUser(db, userId);
     const preferences: UserNotificationPreferences = {
-      email: true, // Email notifications are always enabled as fallback
-      discord: discordEnabled,
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      ...user?.notification_preferences,
+      [channel.prefKey]: enabled && !!url,
     };
+    await updateUserNotificationPreferences(db, userId, preferences);
 
-    // Ensure at least one notification method is available
-    // (This is guaranteed since email is always true, but explicit check for clarity)
-    if (!preferences.email && !preferences.discord) {
-      return {
-        success: false,
-        error: "At least one notification method must be enabled.",
-      };
-    }
+    return {
+      success: true,
+      message: `${channel.label} settings updated successfully.`,
+    };
+  } catch (err) {
+    console.error(`Error updating ${channel.label} settings:`, err);
+    return {
+      success: false,
+      error: `Failed to update ${channel.label} settings. Please try again.`,
+    };
+  }
+}
 
-    try {
-      await updateUserNotificationPreferences(
-        db,
-        event.locals.user.id.toString(),
-        preferences,
-      );
-      return {
-        success: true,
-        message: "Notification preferences updated successfully.",
-      };
-    } catch (err) {
-      console.error("Error updating notification preferences:", err);
-      return {
-        success: false,
-        error: "Failed to update notification preferences. Please try again.",
-      };
-    }
-  },
+export const actions: Actions = {
+  updateDiscordSettings: (event) =>
+    updateChannelSettings(event, {
+      label: "Discord",
+      prefKey: "discord",
+      urlField: "discord_webhook_url",
+      enabledField: "discord_notifications",
+      validate: validateDiscordWebhookUrl,
+      invalidMessage:
+        "Invalid Discord webhook URL. Please provide a valid Discord webhook URL.",
+      persistUrl: updateUserDiscordWebhook,
+    }),
+
+  updateWebhookSettings: (event) =>
+    updateChannelSettings(event, {
+      label: "Webhook",
+      prefKey: "webhook",
+      urlField: "webhook_url",
+      enabledField: "webhook_notifications",
+      validate: validateWebhookUrl,
+      invalidMessage:
+        "Invalid webhook URL. Please provide a public HTTPS endpoint.",
+      persistUrl: updateUserWebhookUrl,
+    }),
 
   testDiscordWebhook: async (event) => {
     if (!event.locals.user) {
       return error(401, { message: "Authentication required." });
     }
 
-    const db = event.platform?.env.DB;
+    const env = event.platform?.env;
+    const db = env?.DB;
     if (!db) {
       return error(500, { message: "Database connection error." });
     }
@@ -180,23 +185,129 @@ export const actions: Actions = {
     }
   },
 
+  testWebhook: async (event) => {
+    if (!event.locals.user) {
+      return error(401, { message: "Authentication required." });
+    }
+
+    const env = event.platform?.env;
+    const db = env?.DB;
+    if (!db) {
+      return error(500, { message: "Database connection error." });
+    }
+
+    // The Test button lives in the same form as the URL input, so test the URL
+    // the user is currently looking at and fall back to the stored one. Reading
+    // only the stored value meant pasting a URL and hitting Test silently
+    // probed the previously saved endpoint, or failed as "not configured".
+    const submittedUrl = (await event.request.formData())
+      .get("webhook_url")
+      ?.toString()
+      .trim();
+
+    const webhookUrl =
+      submittedUrl ||
+      (await getUser(db, event.locals.user.id.toString()))?.webhook_url;
+
+    if (!webhookUrl) {
+      return {
+        success: false,
+        error: "No webhook URL configured. Please add one first.",
+      };
+    }
+
+    if (!validateWebhookUrl(webhookUrl)) {
+      return {
+        success: false,
+        error: "Invalid webhook URL. Please provide a public HTTPS endpoint.",
+      };
+    }
+
+    try {
+      const result = await sendTestWebhookNotification(webhookUrl);
+
+      if (result.success) {
+        return {
+          success: true,
+          message: "Test notification sent successfully! Check your endpoint.",
+        };
+      }
+
+      // Report what the endpoint actually said. "Check your webhook URL" is
+      // wrong and unactionable when the URL is fine and the endpoint rejected
+      // the request.
+      const detail = result.status
+        ? `${result.status}${result.reason ? ` — ${result.reason}` : ""}`
+        : result.reason;
+
+      return {
+        success: false,
+        error: detail
+          ? `Endpoint rejected the test: ${detail}`
+          : "Failed to send test notification. Please check your webhook URL.",
+      };
+    } catch (err) {
+      console.error("Error sending test webhook notification:", err);
+      return {
+        success: false,
+        error:
+          "Failed to send test notification. Please check your webhook URL.",
+      };
+    }
+  },
+
+  /**
+   * Revokes an MCP client's access to this account: its access tokens and the
+   * stored consent, so a future authorization must be approved again rather
+   * than resumed silently. The oauthApplication row is left alone — it is
+   * shared with any other user who connected the same client.
+   */
+  revokeApp: async (event) => {
+    if (!event.locals.user) {
+      return error(401, { message: "Authentication required." });
+    }
+    const db = event.platform?.env?.DB;
+    if (!db) {
+      return error(500, { message: "Database connection error." });
+    }
+
+    const formData = await event.request.formData();
+    const clientId = String(formData.get("client_id") ?? "").trim();
+    if (!clientId) {
+      return fail(400, { success: false, error: "Missing application." });
+    }
+
+    try {
+      await revokeConnectedApp(db, event.locals.user.id.toString(), clientId);
+    } catch (err) {
+      console.error("Failed to revoke connected app:", err);
+      return fail(500, {
+        success: false,
+        error: "Could not revoke access. Please try again.",
+      });
+    }
+
+    return { success: true, revoked: clientId };
+  },
+
   delete: async (event) => {
     if (!event.locals.user || !event.locals.session) {
       return error(401, { message: "Authentication required." });
     }
-    const db = event.platform?.env.DB;
+    const env = event.platform?.env;
+    const db = env?.DB;
     if (!db) {
       console.error("Database connection not available for delete action");
       return error(500, { message: "Database connection error." });
     }
 
-    const userRecord: unknown = await db
+    const userRecord = await db
       .prepare("SELECT email FROM user WHERE id = ?")
       .bind(event.locals.user.id)
-      .first();
+      .first<{ email: string }>();
 
     let userEmail: string | null = null;
-    if (userRecord && typeof userRecord.email === "string") {
+    if (userRecord?.email) {
       userEmail = userRecord.email;
     }
 
@@ -205,19 +316,16 @@ export const actions: Actions = {
       return error(500, { message: "Could not retrieve user email." });
     }
 
-    const blankCookie = createBlankSessionCookie(SESSION_COOKIE_NAME);
-    await invalidateSession(db, event.locals.session.id);
-    event.cookies.set(
-      blankCookie.name,
-      blankCookie.value,
-      blankCookie.attributes as any,
-    );
+    // Sign out first so Better Auth revokes the session and clears its cookie;
+    // deleting the user afterwards cascades away any rows that remain.
+    await getAuth(env).api.signOut({ headers: event.request.headers });
+    event.cookies.delete(SESSION_COOKIE_NAME, { path: "/" });
     await db
       .prepare("DELETE FROM user WHERE id = ?")
       .bind(event.locals.user.id)
       .run();
 
-    await sendMail(event.platform?.env, {
+    await sendMail(env, {
       from: {
         name: "Server Radar",
         email: "mail@radar.iodev.org",

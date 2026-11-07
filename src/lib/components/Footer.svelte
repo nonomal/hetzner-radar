@@ -9,6 +9,7 @@
 	import { DiscordSolid, GithubSolid } from 'flowbite-svelte-icons';
 	import ServerIcon from '$lib/components/ServerIcon.svelte';
 	import Radar from './Radar.svelte';
+	import { resolve } from '$app/paths';
 	const buildDate = import.meta.env.VITE_BUILD_STAMP;
 </script>
 
@@ -16,8 +17,8 @@
 	<div class="mx-auto max-w-7xl md:flex md:justify-between">
 		<div class="mb-6 ml-4 md:mb-0 md:max-w-xl">
 			<div class="flex flex-col">
-				<a href="/" class="flex items-center">
-					<div style="width: 18px; height: 18px" class="mr-3 flex-shrink-0">
+				<a href={resolve('/')} class="flex items-center">
+					<div style="width: 18px; height: 18px" class="mr-3 shrink-0">
 						<Radar />
 					</div>
 					<span
@@ -39,31 +40,37 @@
 				<h2 class="mb-2 text-xs font-semibold text-gray-900 uppercase dark:text-white">
 					Resources
 				</h2>
-				<FooterLinkGroup ulClass="space-y-1">
+				<FooterLinkGroup class="space-y-1">
 					<FooterLink
 						href="/configurations"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Configurations</FooterLink
 					>
 					<FooterLink
 						href="/statistics"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Statistics</FooterLink
 					>
 					<FooterLink
 						data-testid="footer-link-cloud-status"
 						href="/cloud-status"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Cloud Availability</FooterLink
 					>
 					<FooterLink
 						href="/analyze"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Analyze</FooterLink
+					>
+					<FooterLink
+						href="/guide"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
+						>Guide</FooterLink
 					>
 				</FooterLinkGroup>
 			</div>
@@ -71,50 +78,50 @@
 				<h2 class="mb-2 text-xs font-semibold text-gray-900 uppercase dark:text-white">
 					Follow us
 				</h2>
-				<FooterLinkGroup ulClass="space-y-1">
+				<FooterLinkGroup class="space-y-1">
 					<FooterLink
 						href="https://github.com/elsbrock/hetzner-radar"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>GitHub</FooterLink
 					>
 					<FooterLink
 						href="https://discord.gg/dcuGfURbdc"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Discord</FooterLink
 					>
 				</FooterLinkGroup>
 			</div>
 			<div>
 				<h2 class="mb-2 text-xs font-semibold text-gray-900 uppercase dark:text-white">Legal</h2>
-				<FooterLinkGroup ulClass="space-y-1">
+				<FooterLinkGroup class="space-y-1">
 					<FooterLink
 						data-testid="footer-link-privacy"
 						href="/privacy"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Privacy Policy</FooterLink
 					>
 					<FooterLink
 						data-testid="footer-link-terms"
 						href="/terms"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Terms & Conditions</FooterLink
 					>
 					<FooterLink
 						data-testid="footer-link-contact"
 						href="/contact"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Contact</FooterLink
 					>
 					<FooterLink
 						data-testid="footer-link-changelog"
 						href="/changelog"
-						liClass="mb-2"
-						aClass="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline"
+						class="mb-2"
+						classes={{ link: "text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:underline" }}
 						>Changelog</FooterLink
 					>
 				</FooterLinkGroup>
@@ -123,7 +130,7 @@
 	</div>
 	<div class="mx-auto my-6 max-w-7xl lg:my-8">
 		<div
-			class="h-px bg-gradient-to-r from-transparent via-gray-200 to-transparent dark:via-gray-700"
+			class="h-px bg-linear-to-r from-transparent via-gray-200 to-transparent dark:via-gray-700"
 		></div>
 	</div>
 	<div class="relative mx-auto max-w-7xl sm:flex sm:items-center sm:justify-between">

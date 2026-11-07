@@ -324,6 +324,42 @@ describe('AlertService', () => {
 		});
 	});
 
+	describe('SQL query null handling', () => {
+		it('should use json_extract IS NULL (not json_type = null) for optional filter fields', async () => {
+			const mockQueryStatement = {
+				bind: vi.fn().mockReturnThis(),
+				all: vi.fn().mockResolvedValue({ results: [] }),
+				run: vi.fn().mockResolvedValue({ results: [] }),
+				first: vi.fn().mockResolvedValue(null),
+			};
+
+			mockDb.prepare.mockReturnValueOnce(mockQueryStatement);
+
+			await service.processAlerts();
+
+			const sqlQuery = mockDb.prepare.mock.calls[0][0];
+
+			// These fields must use json_extract IS NULL to handle both missing keys
+			// and explicit JSON null values. json_type = 'null' only handles the latter.
+			const optionalFields = [
+				'extrasECC',
+				'extrasINIC',
+				'extrasHWR',
+				'extrasGPU',
+				'extrasRPS',
+				'cpuCores',
+				'cpuThreads',
+				'selectedDatacenters',
+				'selectedCpuModels',
+			];
+
+			for (const field of optionalFields) {
+				expect(sqlQuery).toContain(`json_extract(pa.filter, '$.${field}') IS NULL`);
+				expect(sqlQuery).not.toContain(`json_type(pa.filter, '$.${field}') = 'null'`);
+			}
+		});
+	});
+
 	describe('SQL query construction', () => {
 		it('should use correct IPv4 cost constant', async () => {
 			const mockQueryStatement = {
@@ -371,6 +407,64 @@ describe('AlertService', () => {
 			expect(sqlQuery).toContain('extrasHWR');
 			expect(sqlQuery).toContain('extrasGPU');
 			expect(sqlQuery).toContain('extrasRPS');
+		});
+	});
+
+	describe('SQL diskMode handling', () => {
+		// Capture the SQL once for all assertions in this describe block.
+		const getSql = async () => {
+			const mockQueryStatement = {
+				bind: vi.fn().mockReturnThis(),
+				all: vi.fn().mockResolvedValue({ results: [] }),
+				run: vi.fn().mockResolvedValue({ results: [] }),
+				first: vi.fn().mockResolvedValue(null),
+			};
+			mockDb.prepare.mockReturnValueOnce(mockQueryStatement);
+			await service.processAlerts();
+			return mockDb.prepare.mock.calls[0][0] as string;
+		};
+
+		it('should reference the diskMode filter field', async () => {
+			const sql = await getSql();
+			expect(sql).toContain("json_extract(pa.filter, '$.diskMode')");
+		});
+
+		it('should default missing diskMode to "and" via COALESCE', async () => {
+			// Pre-PR-273 alerts have no diskMode key. The SQL must coalesce to 'and'
+			// so behavior is unchanged for existing alerts in the wild.
+			const sql = await getSql();
+			expect(sql).toMatch(/COALESCE\(\s*json_extract\(pa\.filter, '\$\.diskMode'\)\s*,\s*'and'\s*\)/);
+		});
+
+		it('should branch on OR vs AND with CASE', async () => {
+			const sql = await getSql();
+			// Both branches must be present.
+			expect(sql).toMatch(/CASE\s+WHEN[\s\S]+=\s*'or'\s+THEN[\s\S]+ELSE[\s\S]+END/);
+		});
+
+		it('should gate each disk leg on its non-default range in OR mode', async () => {
+			// OR mode must skip a disk type whose count range is at default
+			// (mirrors generateFilterQuery in src/lib/api/frontend/filter.ts).
+			const sql = await getSql();
+			expect(sql).toContain("json_extract(pa.filter, '$.ssdNvmeCount[0]') != 0 OR json_extract(pa.filter, '$.ssdNvmeCount[1]') != 8");
+			expect(sql).toContain("json_extract(pa.filter, '$.ssdSataCount[0]') != 0 OR json_extract(pa.filter, '$.ssdSataCount[1]') != 4");
+			expect(sql).toContain("json_extract(pa.filter, '$.hddCount[0]') != 0 OR json_extract(pa.filter, '$.hddCount[1]') != 15");
+		});
+	});
+
+	describe('webhook channel wiring', () => {
+		it('should select the webhook columns', async () => {
+			const mockQueryStatement = {
+				bind: vi.fn().mockReturnThis(),
+				all: vi.fn().mockResolvedValue({ results: [] }),
+				run: vi.fn().mockResolvedValue({ results: [] }),
+				first: vi.fn().mockResolvedValue(null),
+			};
+			mockDb.prepare.mockReturnValueOnce(mockQueryStatement);
+			await service.processAlerts();
+			const sql = mockDb.prepare.mock.calls[0][0] as string;
+			expect(sql).toContain('pa.webhook_notifications');
+			expect(sql).toContain('user.webhook_url');
 		});
 	});
 });

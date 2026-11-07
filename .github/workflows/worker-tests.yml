@@ -5,11 +5,19 @@ on:
     branches: [main, develop]
     paths:
       - "worker/**"
+      # The worker imports @server-radar/filter-spec, so a change there can break
+      # these tests without touching worker/ at all.
+      - "packages/**"
+      - "package-lock.json"
       - ".github/workflows/worker-tests.yml"
   pull_request:
     branches: [main, develop]
     paths:
       - "worker/**"
+      # The worker imports @server-radar/filter-spec, so a change there can break
+      # these tests without touching worker/ at all.
+      - "packages/**"
+      - "package-lock.json"
       - ".github/workflows/worker-tests.yml"
 
 jobs:
@@ -22,12 +30,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: "./package-lock.json"
 
@@ -46,12 +54,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: "./package-lock.json"
 

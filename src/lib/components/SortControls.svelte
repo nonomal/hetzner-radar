@@ -3,7 +3,7 @@
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { faArrowUp, faArrowDown, faSort } from '@fortawesome/free-solid-svg-icons';
 
-	type SortField = 'price' | 'ram' | 'storage';
+	type SortField = 'price' | 'ram' | 'storage' | 'cpu_score' | 'cpu_multicore_score';
 
 	let { sortField = $bindable('price'), sortDirection = $bindable('asc') } = $props<{
 		sortField?: SortField;
@@ -13,12 +13,14 @@
 	const sortFields: { value: SortField; name: string }[] = [
 		{ value: 'price', name: 'Price' },
 		{ value: 'ram', name: 'RAM' },
-		{ value: 'storage', name: 'Storage' }
+		{ value: 'storage', name: 'Storage' },
+		{ value: 'cpu_score', name: 'GB6 single' },
+		{ value: 'cpu_multicore_score', name: 'GB6 multi' }
 	];
 </script>
 
 <div class="flex items-center">
-	<ButtonGroup size="xs" class="divide-x divide-gray-300 font-semibold dark:divide-gray-600">
+	<ButtonGroup size="sm" class="h-8 divide-x divide-gray-300 font-semibold dark:divide-gray-600">
 		<InputAddon
 			size="sm"
 			class="border-r-0 bg-gray-50 text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300"

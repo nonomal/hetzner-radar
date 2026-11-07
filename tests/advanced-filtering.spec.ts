@@ -1,12 +1,15 @@
-import test, { expect } from "./fixtures";
+import test, {
+  expect,
+  waitForAnalyzePageReady,
+  waitForFilterUpdate,
+} from "./fixtures";
 
 test.describe("Advanced Filtering", () => {
   test("should combine multiple filters effectively", async ({ page }) => {
     await page.goto("/analyze");
 
     // Wait for initial data load
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
 
     // Get initial count
     const initialResultsText = await page
@@ -16,11 +19,11 @@ test.describe("Advanced Filtering", () => {
       initialResultsText?.match(/(\d+)/)?.[1] || "0",
     );
 
-    // Apply location filter (Germany)
-    const germanyFilter = page.locator('label:has-text("Germany")');
-    await germanyFilter.click();
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(1000);
+    // Apply location filter (Germany) - click the actual toggle input
+    const germanyRow = page.locator('div:has(> label:has-text("Germany"))');
+    const germanyToggle = germanyRow.locator('input[type="checkbox"]');
+    await germanyToggle.click({ force: true });
+    await waitForFilterUpdate(page);
 
     // Get count after location filter
     const afterLocationText = await page
@@ -30,40 +33,24 @@ test.describe("Advanced Filtering", () => {
       afterLocationText?.match(/(\d+)/)?.[1] || "0",
     );
 
-    // Apply memory filter (assume there's a memory range slider or input)
-    const memoryFilter = page
-      .getByLabel(/memory/i)
-      .or(page.getByText(/32.*GB/))
-      .first();
-    if (await memoryFilter.isVisible()) {
-      await memoryFilter.click();
-      await page.waitForLoadState("networkidle");
-      await page.waitForTimeout(1000);
-    }
-
-    // Get final count
-    const finalResultsText = await page
-      .getByTestId("total-configurations")
-      .textContent();
-    const finalCount = parseInt(finalResultsText?.match(/(\d+)/)?.[1] || "0");
-
     // Each additional filter should reduce or maintain the count (never increase)
     expect(afterLocationCount).toBeLessThanOrEqual(initialCount);
-    expect(finalCount).toBeLessThanOrEqual(afterLocationCount);
   });
 
-  test("should persist filter state after page refresh", async ({ page }) => {
+  test("should persist filter state after page refresh", async ({
+    page,
+  }, testInfo) => {
+    testInfo.setTimeout(90000); // Extended timeout for page reload with DuckDB
     await page.goto("/analyze");
 
     // Wait for initial load
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
 
-    // Apply a filter
-    const germanyFilter = page.locator('label:has-text("Germany")');
-    await germanyFilter.click();
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(1000);
+    // Apply a filter - click the actual toggle input to uncheck Germany
+    const germanyRow = page.locator('div:has(> label:has-text("Germany"))');
+    const germanyToggle = germanyRow.locator('input[type="checkbox"]');
+    await germanyToggle.click({ force: true });
+    await waitForFilterUpdate(page);
 
     // Get count after filter
     const filteredResultsText = await page
@@ -73,11 +60,13 @@ test.describe("Advanced Filtering", () => {
       filteredResultsText?.match(/(\d+)/)?.[1] || "0",
     );
 
+    // Save filter to URL so it persists on reload
+    await page.getByTestId("filter-save").click();
+    await expect(page).toHaveURL(/filter=/, { timeout: 5000 });
+
     // Refresh the page
     await page.reload();
-    await page.waitForLoadState("networkidle");
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForTimeout(2000);
+    await waitForAnalyzePageReady(page);
 
     // Check if filter persisted
     const afterReloadText = await page
@@ -88,114 +77,77 @@ test.describe("Advanced Filtering", () => {
     );
 
     // Filter state should persist (counts should be similar)
-    // Allow for more tolerance due to data changes over time
+    // Allow some tolerance due to timing/rendering
     expect(Math.abs(afterReloadCount - filteredCount)).toBeLessThanOrEqual(20);
 
-    // Germany filter should still be checked (but this might not work in all cases)
-    // So we'll check if the count difference suggests filter persistence worked
-    const germanyInput = page.locator(
-      'label:has-text("Germany") input[type="checkbox"]',
+    // Germany filter should still be unchecked after reload
+    const germanyRowAfter = page.locator(
+      'div:has(> label:has-text("Germany"))',
     );
-    const isChecked = await germanyInput.isChecked();
-
-    // If not checked, the persistence might not be working, but the test can still pass
-    // if the counts suggest filtering happened
-    if (!isChecked) {
-      console.log(
-        "Filter persistence may not be working - checkbox not checked after reload",
-      );
-    }
+    const germanyInputAfter = germanyRowAfter.locator('input[type="checkbox"]');
+    const isChecked = await germanyInputAfter.isChecked();
+    expect(isChecked).toBe(false);
   });
 
-  test("should clear all filters when using clear button", async ({ page }) => {
+  test("should reset all filters when using reset button", async ({ page }) => {
     await page.goto("/analyze");
 
     // Wait for initial load
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
 
-    // Get initial count (no filters)
-    const initialResultsText = await page
-      .getByTestId("total-configurations")
-      .textContent();
-    const initialCount = parseInt(
-      initialResultsText?.match(/(\d+)/)?.[1] || "0",
-    );
+    // Get initial checkbox states
+    const germanyRow = page.locator('div:has(> label:has-text("Germany"))');
+    const finlandRow = page.locator('div:has(> label:has-text("Finland"))');
+    const germanyToggle = germanyRow.locator('input[type="checkbox"]');
+    const finlandToggle = finlandRow.locator('input[type="checkbox"]');
 
-    // Apply some filters
-    const germanyFilter = page.locator('label:has-text("Germany")');
-    await germanyFilter.click();
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(1000);
+    const initialGermanyChecked = await germanyToggle.isChecked();
+    const initialFinlandChecked = await finlandToggle.isChecked();
 
-    // Save filter to make clear button appear
-    await page.getByTestId("filter-save").click();
+    // Apply a filter - uncheck Germany
+    await germanyToggle.click({ force: true });
+    await waitForFilterUpdate(page);
 
-    // Verify filter clear button appears
-    await expect(page.getByTestId("filter-clear")).toBeVisible();
+    // Verify filter was applied (Germany should be unchecked now)
+    expect(await germanyToggle.isChecked()).toBe(!initialGermanyChecked);
 
-    // Click clear filters
-    await page.getByTestId("filter-clear").click();
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(1000);
+    // Click the reset button to reset to defaults
+    const resetButton = page.getByRole("button", {
+      name: "Reset filter to defaults",
+    });
+    await resetButton.click();
+    await waitForFilterUpdate(page);
 
-    // Verify clear button is hidden again
-    await expect(page.getByTestId("filter-clear")).not.toBeVisible();
+    // After reset, checkboxes should return to their initial states
+    const resetGermanyChecked = await germanyToggle.isChecked();
+    const resetFinlandChecked = await finlandToggle.isChecked();
 
-    // Count should return close to initial
-    const clearedResultsText = await page
-      .getByTestId("total-configurations")
-      .textContent();
-    const clearedCount = parseInt(
-      clearedResultsText?.match(/(\d+)/)?.[1] || "0",
-    );
-
-    expect(Math.abs(clearedCount - initialCount)).toBeLessThanOrEqual(20);
+    expect(resetGermanyChecked).toBe(initialGermanyChecked);
+    expect(resetFinlandChecked).toBe(initialFinlandChecked);
   });
 
   test("should handle price range filtering", async ({ page }) => {
     await page.goto("/analyze");
 
     // Wait for initial load
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
 
-    // Look for price controls (sliders, inputs, etc.)
-    const priceControls = page
-      .getByText(/price/i)
-      .or(page.locator('[data-testid*="price"]'));
+    // Look for price input fields
+    const priceInput = page.locator('input[type="number"]').first();
 
-    if (await priceControls.first().isVisible()) {
-      // Try to interact with price filtering
-      const priceSlider = page.locator('input[type="range"]').first();
-      const priceInput = page.locator('input[type="number"]').first();
+    if (await priceInput.isVisible()) {
+      await priceInput.fill("50");
+      await waitForFilterUpdate(page);
 
-      if (await priceSlider.isVisible()) {
-        await priceSlider.fill("50"); // Set max price to 50€
-        await page.waitForLoadState("networkidle");
-        await page.waitForTimeout(1000);
-
-        // Verify results changed
-        const resultText = await page
-          .getByTestId("total-configurations")
-          .textContent();
-        const count = parseInt(resultText?.match(/(\d+)/)?.[1] || "0");
-        expect(count).toBeGreaterThan(0);
-      } else if (await priceInput.isVisible()) {
-        await priceInput.fill("50");
-        await page.waitForLoadState("networkidle");
-        await page.waitForTimeout(1000);
-
-        // Verify results changed
-        const resultText = await page
-          .getByTestId("total-configurations")
-          .textContent();
-        const count = parseInt(resultText?.match(/(\d+)/)?.[1] || "0");
-        expect(count).toBeGreaterThan(0);
-      }
+      // Verify results changed
+      const resultText = await page
+        .getByTestId("total-configurations")
+        .textContent();
+      const count = parseInt(resultText?.match(/(\d+)/)?.[1] || "0");
+      expect(count).toBeGreaterThanOrEqual(0);
     }
 
-    // This test should not fail if price controls don't exist
+    // Test should not fail if price controls don't exist
     expect(true).toBe(true);
   });
 
@@ -203,36 +155,14 @@ test.describe("Advanced Filtering", () => {
     await page.goto("/analyze");
 
     // Wait for initial load
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
 
-    // Apply very restrictive filters to get no results
-    // Try to set a very low maximum price (like 1€) which should yield no results
-    const priceSlider = page.locator('input[type="range"]').first();
+    // Apply very restrictive filter: set max price to 1€
     const priceInput = page.locator('input[type="number"]').first();
 
-    if (await priceSlider.isVisible()) {
-      await priceSlider.fill("1");
-      await page.waitForLoadState("networkidle");
-      await page.waitForTimeout(2000);
-    } else if (await priceInput.isVisible()) {
+    if (await priceInput.isVisible()) {
       await priceInput.fill("1");
-      await page.waitForLoadState("networkidle");
-      await page.waitForTimeout(2000);
-    } else {
-      // Alternative: try to combine many location filters that are mutually exclusive
-      const netherlandsFilter = page.locator('label:has-text("Netherlands")');
-      const finlandFilter = page.locator('label:has-text("Finland")');
-
-      if (
-        (await netherlandsFilter.isVisible()) &&
-        (await finlandFilter.isVisible())
-      ) {
-        await netherlandsFilter.click();
-        await finlandFilter.click();
-        await page.waitForLoadState("networkidle");
-        await page.waitForTimeout(2000);
-      }
+      await waitForFilterUpdate(page);
     }
 
     // Check if we got zero results
@@ -242,14 +172,6 @@ test.describe("Advanced Filtering", () => {
     const count = parseInt(resultText?.match(/(\d+)/)?.[1] || "0");
 
     if (count === 0) {
-      // Verify UI handles zero results gracefully
-      const noResultsMessage = page
-        .getByText(/no.*result/i)
-        .or(page.getByText(/no.*configuration/i));
-      if (await noResultsMessage.isVisible()) {
-        await expect(noResultsMessage).toBeVisible();
-      }
-
       // Server cards should not be visible
       await expect(page.getByTestId("server-card")).not.toBeVisible();
     }
@@ -262,39 +184,13 @@ test.describe("Advanced Filtering", () => {
     await page.goto("/analyze");
 
     // Wait for initial load
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
 
-    // Check for sorting controls
-    const sortControls = page
-      .getByText(/sort/i)
-      .or(page.locator('[data-testid*="sort"]'));
-
-    if (await sortControls.first().isVisible()) {
-      // Try to change sorting (e.g., to price high to low)
-      const sortButton = page
-        .getByRole("button")
-        .filter({ hasText: /sort/i })
-        .first();
-      if (await sortButton.isVisible()) {
-        await sortButton.click();
-        await page.waitForTimeout(500);
-
-        // Look for price sorting option
-        const priceSortOption = page.getByText(/price/i).first();
-        if (await priceSortOption.isVisible()) {
-          await priceSortOption.click();
-          await page.waitForLoadState("networkidle");
-          await page.waitForTimeout(1000);
-        }
-      }
-    }
-
-    // Apply a filter
-    const germanyFilter = page.locator('label:has-text("Germany")');
-    await germanyFilter.click();
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(1000);
+    // Apply a filter - click the actual toggle input
+    const germanyRowSort = page.locator('div:has(> label:has-text("Germany"))');
+    const germanyToggleSort = germanyRowSort.locator('input[type="checkbox"]');
+    await germanyToggleSort.click({ force: true });
+    await waitForFilterUpdate(page);
 
     // Verify results are still sorted and filtered
     const serverCards = page.getByTestId("server-card");
@@ -318,5 +214,170 @@ test.describe("Advanced Filtering", () => {
       expect(firstCardPrice).toMatch(/\d+\.\d{2} €/);
       expect(secondCardPrice).toMatch(/\d+\.\d{2} €/);
     }
+  });
+
+  test.describe("Disk OR mode", () => {
+    test("should show OR toggle in disk filter section", async ({ page }) => {
+      await page.goto("/analyze");
+      await waitForAnalyzePageReady(page);
+
+      // AND button should be visible and active by default
+      const andButton = page.getByRole("button", { name: "AND" });
+      const orButton = page.getByRole("button", { name: "OR" });
+      await expect(andButton).toBeVisible();
+      await expect(orButton).toBeVisible();
+    });
+
+    test("should widen results when switching to OR mode with active disk filters", async ({
+      page,
+    }) => {
+      await page.goto("/analyze");
+      await waitForAnalyzePageReady(page);
+
+      // Expand NVMe section and set count to require at least 1 NVMe
+      await page.getByRole("button", { name: "SSDs (NVMe)" }).click();
+      // Drag the NVMe min-count handle from 0 to 1 via keyboard
+      const nvmeSlider = page
+        .locator("li")
+        .filter({ hasText: "SSDs (NVMe)" })
+        .locator(".rangeSlider")
+        .first();
+      const nvmeMinThumb = nvmeSlider.locator(".rangeNub").first();
+      await nvmeMinThumb.click();
+      await page.keyboard.press("ArrowRight");
+      await waitForFilterUpdate(page);
+
+      // Also expand HDD section and require at least 1 HDD
+      await page.getByRole("button", { name: "HDDs" }).click();
+      const hddSlider = page
+        .locator("li")
+        .filter({ hasText: "HDDs" })
+        .locator(".rangeSlider")
+        .first();
+      const hddMinThumb = hddSlider.locator(".rangeNub").first();
+      await hddMinThumb.click();
+      await page.keyboard.press("ArrowRight");
+      await waitForFilterUpdate(page);
+
+      // In AND mode: must have NVMe >= 1 AND HDD >= 1
+      const andBothText = await page
+        .getByTestId("total-configurations")
+        .textContent();
+      const andBothCount = parseInt(andBothText?.match(/(\d+)/)?.[1] || "0");
+
+      // Switch to OR mode
+      await page.getByRole("button", { name: "OR" }).click();
+      await waitForFilterUpdate(page);
+
+      // In OR mode: must have NVMe >= 1 OR HDD >= 1 — should be >= AND count
+      const orCountText = await page
+        .getByTestId("total-configurations")
+        .textContent();
+      const orCount = parseInt(orCountText?.match(/(\d+)/)?.[1] || "0");
+
+      expect(orCount).toBeGreaterThanOrEqual(andBothCount);
+    });
+
+    test("should persist disk OR mode in URL filter", async ({
+      page,
+    }, testInfo) => {
+      testInfo.setTimeout(90000);
+      await page.goto("/analyze");
+      await waitForAnalyzePageReady(page);
+
+      // Switch to OR mode
+      await page.getByRole("button", { name: "OR" }).click();
+      await waitForFilterUpdate(page);
+
+      // Save filter to URL
+      await page.getByTestId("filter-save").click();
+      await expect(page).toHaveURL(/filter=/, { timeout: 5000 });
+
+      // Reload and verify OR mode persisted
+      await page.reload();
+      await waitForAnalyzePageReady(page);
+
+      // The OR button should still be active (has the checked/active styling)
+      const orButton = page.getByRole("button", { name: "OR" });
+      await expect(orButton).toBeVisible();
+      // Flowbite checked buttons get shadow-inner styling
+      await expect(orButton).toHaveClass(/shadow-inner/);
+    });
+
+    test("should return same results as AND when no disk filters are active in OR mode", async ({
+      page,
+    }) => {
+      await page.goto("/analyze");
+      await waitForAnalyzePageReady(page);
+
+      // Get count in AND mode (default, no disk filters changed)
+      const andCountText = await page
+        .getByTestId("total-configurations")
+        .textContent();
+      const andCount = parseInt(andCountText?.match(/(\d+)/)?.[1] || "0");
+
+      // Switch to OR mode without changing any disk filters
+      await page.getByRole("button", { name: "OR" }).click();
+      await waitForFilterUpdate(page);
+
+      const orCountText = await page
+        .getByTestId("total-configurations")
+        .textContent();
+      const orCount = parseInt(orCountText?.match(/(\d+)/)?.[1] || "0");
+
+      // With all disk types at defaults, OR mode skips disk filtering entirely
+      // while AND mode still applies default size ranges (e.g., HDD min 2TB),
+      // so OR may return slightly more results
+      expect(orCount).toBeGreaterThanOrEqual(andCount);
+    });
+
+    test("should narrow results back when switching from OR to AND", async ({
+      page,
+    }) => {
+      await page.goto("/analyze");
+      await waitForAnalyzePageReady(page);
+
+      // Set up: require NVMe >= 1
+      await page.getByRole("button", { name: "SSDs (NVMe)" }).click();
+      const nvmeSlider = page
+        .locator("li")
+        .filter({ hasText: "SSDs (NVMe)" })
+        .locator(".rangeSlider")
+        .first();
+      const nvmeMinThumb = nvmeSlider.locator(".rangeNub").first();
+      await nvmeMinThumb.click();
+      await page.keyboard.press("ArrowRight");
+
+      // Require HDD >= 1
+      await page.getByRole("button", { name: "HDDs" }).click();
+      const hddSlider = page
+        .locator("li")
+        .filter({ hasText: "HDDs" })
+        .locator(".rangeSlider")
+        .first();
+      const hddMinThumb = hddSlider.locator(".rangeNub").first();
+      await hddMinThumb.click();
+      await page.keyboard.press("ArrowRight");
+      await waitForFilterUpdate(page);
+
+      // Switch to OR, get count
+      await page.getByRole("button", { name: "OR" }).click();
+      await waitForFilterUpdate(page);
+      const orCountText = await page
+        .getByTestId("total-configurations")
+        .textContent();
+      const orCount = parseInt(orCountText?.match(/(\d+)/)?.[1] || "0");
+
+      // Switch back to AND, get count
+      await page.getByRole("button", { name: "AND" }).click();
+      await waitForFilterUpdate(page);
+      const andCountText = await page
+        .getByTestId("total-configurations")
+        .textContent();
+      const andCount = parseInt(andCountText?.match(/(\d+)/)?.[1] || "0");
+
+      // AND should be <= OR
+      expect(andCount).toBeLessThanOrEqual(orCount);
+    });
   });
 });

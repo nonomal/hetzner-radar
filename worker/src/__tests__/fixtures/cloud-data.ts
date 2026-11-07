@@ -21,7 +21,10 @@ export const mockServerTypes: ServerTypeInfo[] = [
 		disk: 25,
 		cpu_type: 'shared',
 		architecture: 'x86',
+		category: 'regular_purpose',
+		storageType: 'local',
 		isDeprecated: false,
+		deprecated: false,
 	},
 	{
 		id: 2,
@@ -32,7 +35,10 @@ export const mockServerTypes: ServerTypeInfo[] = [
 		disk: 40,
 		cpu_type: 'shared',
 		architecture: 'x86',
+		category: 'regular_purpose',
+		storageType: 'local',
 		isDeprecated: false,
+		deprecated: false,
 	},
 	{
 		id: 3,
@@ -43,7 +49,10 @@ export const mockServerTypes: ServerTypeInfo[] = [
 		disk: 80,
 		cpu_type: 'shared',
 		architecture: 'x86',
+		category: 'regular_purpose',
+		storageType: 'local',
 		isDeprecated: true,
+		deprecated: true,
 	},
 ];
 
@@ -116,8 +125,15 @@ export const mockHetznerServerTypesResponse = {
 			disk: 25,
 			storage_type: 'local' as const,
 			cpu_type: 'shared' as const,
+			category: 'regular_purpose',
 			architecture: 'x86',
 			deprecation: null,
+			// cx11: available in nbg1 + fsn1, supported everywhere.
+			locations: [
+				{ id: 1, name: 'nbg1', available: true, recommended: false, deprecation: null },
+				{ id: 2, name: 'fsn1', available: true, recommended: false, deprecation: null },
+				{ id: 3, name: 'hel1', available: false, recommended: false, deprecation: null },
+			],
 		},
 		{
 			id: 2,
@@ -128,8 +144,15 @@ export const mockHetznerServerTypesResponse = {
 			disk: 40,
 			storage_type: 'local' as const,
 			cpu_type: 'shared' as const,
+			category: 'regular_purpose',
 			architecture: 'x86',
 			deprecation: null,
+			// cx21: available in nbg1 + hel1, supported everywhere.
+			locations: [
+				{ id: 1, name: 'nbg1', available: true, recommended: false, deprecation: null },
+				{ id: 2, name: 'fsn1', available: false, recommended: false, deprecation: null },
+				{ id: 3, name: 'hel1', available: true, recommended: false, deprecation: null },
+			],
 		},
 		{
 			id: 3,
@@ -140,76 +163,131 @@ export const mockHetznerServerTypesResponse = {
 			disk: 80,
 			storage_type: 'local' as const,
 			cpu_type: 'shared' as const,
+			category: 'regular_purpose',
 			architecture: 'x86',
 			deprecation: {
 				unavailable_after: '2024-12-31T23:59:59+00:00',
 				announced: '2023-12-01T00:00:00+00:00',
 			},
+			// cx31: available in fsn1 + hel1, supported everywhere.
+			locations: [
+				{ id: 1, name: 'nbg1', available: false, recommended: false, deprecation: null },
+				{ id: 2, name: 'fsn1', available: true, recommended: false, deprecation: null },
+				{ id: 3, name: 'hel1', available: true, recommended: false, deprecation: null },
+			],
 		},
 	],
+	meta: {
+		pagination: {
+			page: 1,
+			per_page: 50,
+			previous_page: null,
+			next_page: null,
+			last_page: 1,
+			total_entries: 3,
+		},
+	},
 };
 
-export const mockHetznerDatacentersResponse = {
-	datacenters: [
+export const mockHetznerLocationsResponse = {
+	locations: [
 		{
 			id: 1,
-			name: 'nbg1-dc3',
-			description: 'Nuremberg 1 DC 3',
-			location: {
-				id: 1,
-				name: 'nbg1',
-				description: 'Nuremberg DC Park 1',
-				country: 'Germany',
-				city: 'Nuremberg',
-				latitude: 49.452102,
-				longitude: 11.076665,
-				network_zone: 'eu-central',
-			},
-			server_types: {
-				supported: [1, 2, 3],
-				available: [1, 2],
-				available_for_migration: [1, 2, 3],
-			},
+			name: 'nbg1',
+			description: 'Nuremberg DC Park 1',
+			country: 'Germany',
+			city: 'Nuremberg',
+			latitude: 49.452102,
+			longitude: 11.076665,
+			network_zone: 'eu-central',
 		},
 		{
 			id: 2,
-			name: 'fsn1-dc14',
-			description: 'Falkenstein 1 DC 14',
-			location: {
-				id: 2,
-				name: 'fsn1',
-				description: 'Falkenstein DC Park 1',
-				country: 'Germany',
-				city: 'Falkenstein',
-				latitude: 50.47612,
-				longitude: 12.370071,
-				network_zone: 'eu-central',
-			},
-			server_types: {
-				supported: [1, 2, 3],
-				available: [1, 3],
-				available_for_migration: [1, 2, 3],
-			},
+			name: 'fsn1',
+			description: 'Falkenstein DC Park 1',
+			country: 'Germany',
+			city: 'Falkenstein',
+			latitude: 50.47612,
+			longitude: 12.370071,
+			network_zone: 'eu-central',
 		},
 		{
 			id: 3,
-			name: 'hel1-dc2',
-			description: 'Helsinki 1 DC 2',
-			location: {
-				id: 3,
-				name: 'hel1',
-				description: 'Helsinki DC Park 1',
-				country: 'Finland',
-				city: 'Helsinki',
-				latitude: 60.169857,
-				longitude: 24.938379,
-				network_zone: 'eu-central',
-			},
-			server_types: {
-				supported: [1, 2, 3],
-				available: [2, 3],
-				available_for_migration: [1, 2, 3],
-			},
+			name: 'hel1',
+			description: 'Helsinki DC Park 1',
+			country: 'Finland',
+			city: 'Helsinki',
+			latitude: 60.169857,
+			longitude: 24.938379,
+			network_zone: 'eu-central',
 		},
 	],
+	meta: {
+		pagination: {
+			page: 1,
+			per_page: 50,
+			previous_page: null,
+			next_page: null,
+			last_page: 1,
+			total_entries: 3,
+		},
+	},
+};
+
+export const mockHetznerServerTypesResponsePaginatedPage1 = {
+	server_types: [
+		{
+			id: 1,
+			name: 'cx11',
+			description: '1 vCPU, 1 GB RAM, 25 GB Disk',
+			cores: 1,
+			memory: 1073741824,
+			disk: 25,
+			storage_type: 'local' as const,
+			cpu_type: 'shared' as const,
+			category: 'regular_purpose',
+			architecture: 'x86',
+			deprecation: null,
+			locations: [{ id: 1, name: 'nbg1', available: true, recommended: false, deprecation: null }],
+		},
+	],
+	meta: {
+		pagination: {
+			page: 1,
+			per_page: 50,
+			previous_page: null,
+			next_page: 2,
+			last_page: 2,
+			total_entries: 2,
+		},
+	},
+};
+
+export const mockHetznerServerTypesResponsePaginatedPage2 = {
+	server_types: [
+		{
+			id: 99,
+			name: 'ccx23',
+			description: '4 vCPU, 16 GB RAM, 80 GB Disk',
+			cores: 4,
+			memory: 17179869184,
+			disk: 80,
+			storage_type: 'local' as const,
+			cpu_type: 'dedicated' as const,
+			category: 'general_purpose',
+			architecture: 'x86',
+			deprecation: null,
+			locations: [{ id: 1, name: 'nbg1', available: false, recommended: false, deprecation: null }],
+		},
+	],
+	meta: {
+		pagination: {
+			page: 2,
+			per_page: 50,
+			previous_page: 1,
+			next_page: null,
+			last_page: 2,
+			total_entries: 2,
+		},
+	},
 };

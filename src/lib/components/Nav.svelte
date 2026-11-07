@@ -3,20 +3,19 @@
 	import {
 		faBell,
 		faBinoculars,
-		faChartSimple,
-		faCircleInfo,
+		faChartLine,
 		faCloud,
-		faCog,
 		faHouse,
 		faKey,
+		faList,
 		faRightFromBracket,
-		faServer
+		faServer,
+		faUser
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import {
 		Badge,
 		Button,
-		DarkMode,
 		Navbar,
 		NavBrand,
 		NavHamburger,
@@ -24,16 +23,16 @@
 		NavUl
 	} from 'flowbite-svelte';
 	import Radar from './Radar.svelte';
+	import SettingsPopup from '$lib/components/SettingsPopup.svelte';
 
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { session } from '$lib/stores/session';
 	import { settingsStore } from '$lib/stores/settings';
-	import { faGithub } from '@fortawesome/free-brands-svg-icons';
 
 	let activeUrl = $derived($page.url.pathname);
 	let isHoveringAlerts = $state(false);
-	let isNavOpen = $state(false); // State for mobile nav visibility
 	let isActuallyNavigating = $derived($navigating !== null);
 	let isVisible = $state(false); // Controls opacity
 	let isAnimating = $state(false); // Controls animation class
@@ -106,62 +105,49 @@
 		}
 	});
 
-	// Close nav on navigation
-	$effect(() => {
-		if ($page.url) {
-			// Ensure url is available
-			isNavOpen = false;
-		}
-	});
 </script>
 
-<Navbar class="relative h-15 w-full">
+<Navbar breakpoint="xl" navContainerClass="pt-2" class="relative z-30 h-[4.75rem] w-full">
 	<NavBrand href="/">
 		<div style="width: 32px; height: 32px">
 			<Radar />
 		</div>
 		<div class="ml-5 leading-none md:-mt-1">
-			<p class="self-center text-xl font-semibold whitespace-nowrap text-black dark:text-white">
+			<span class="self-center text-xl font-semibold whitespace-nowrap text-black dark:text-white">
 				Server Radar <Badge>beta</Badge>
-			</p>
-			<span class="text-xs text-gray-500 dark:text-gray-200"
-				>The Hetzner Auction Price Tracker.</span
+			</span>
+			<span class="block text-xs text-gray-500 dark:text-gray-200"
+				>Prices. Availability. Alerts.</span
 			>
 		</div>
 	</NavBrand>
 
-	<div class="hidden items-center md:order-2 lg:flex">
-		<Button
-			size="md"
-			color="alternative"
-			href="https://github.com/elsbrock/hetzner-radar"
-			class="
-            border-gray-400 bg-gray-50
-            p-2 px-4
-            text-gray-800
-            ring-4
-            ring-orange-100
-            hover:border-orange-400 hover:text-gray-800
-            hover:ring-orange-200 dark:border-gray-500
-            dark:bg-gray-700 dark:text-gray-200
-            dark:ring-orange-900/50 dark:hover:border-orange-500
-            dark:hover:text-gray-100 dark:hover:ring-orange-800/50
-        "
-		>
-			<FontAwesomeIcon class="me-2 h-5 w-5" icon={faGithub} />
-			Star
-		</Button>
-		<div class="mx-3 h-6 w-px bg-gray-300 dark:bg-gray-600"></div>
+	<!-- Vertical separator after brand (desktop only) -->
+	<div class="mx-4 hidden h-8 w-px bg-gray-300 xl:block dark:bg-gray-600"></div>
 
+	<div class="hidden items-center md:order-2 xl:flex">
 		{#if $session}
+			<!-- Alerts button for logged-in users -->
+			<Button
+				size="sm"
+				href="/alerts"
+				class="p-1.5 px-3"
+				onmouseenter={() => (isHoveringAlerts = true)}
+				onmouseleave={() => (isHoveringAlerts = false)}
+			>
+				<FontAwesomeIcon class="me-2 h-4 w-4" icon={faBell} shake={isHoveringAlerts} />
+				Alerts
+			</Button>
+			<div class="mx-3 h-6 w-px bg-gray-300 dark:bg-gray-600"></div>
+
 			<!-- Desktop Settings Icon -->
 			<a
-				href="/settings"
+				href={resolve('/settings')}
 				data-testid="nav-settings-desktop"
-				class="mr-2 rounded-lg p-2 text-gray-500 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-gray-300"
+				class="mr-2 flex aspect-square h-9 w-9 shrink-0 items-center justify-center rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-gray-300"
 				aria-label="Settings"
 			>
-				<FontAwesomeIcon class="h-5 w-5" icon={faCog} />
+				<FontAwesomeIcon class="h-4 w-4" icon={faUser} />
 			</a>
 
 			<!-- Desktop Sign Out -->
@@ -170,7 +156,7 @@
 				method="POST"
 				use:enhance={() => {
 					session.set(null);
-					return goto('/auth/logout');
+					return goto(resolve('/auth/logout'));
 				}}
 				class="mr-3"
 			>
@@ -196,140 +182,90 @@
 			</Button>
 		{/if}
 
-		<div class="flex items-center">
-			<!-- Use DarkMode component directly -->
-			<DarkMode />
-		</div>
+		<!-- Settings popup (includes dark mode) -->
+		<SettingsPopup />
 	</div>
 
-	<div class="flex md:order-2 lg:hidden">
-		<Button href="/analyze" aria-label="Analyze" size="xs">
+	<div class="flex md:order-2 xl:hidden">
+		<Button href="/analyze" aria-label="Servers" size="xs">
 			<FontAwesomeIcon class="h-5 w-5" icon={faBinoculars} /><span class="ml-2 hidden md:inline">
-				Analyze</span
+				Servers</span
 			>
 		</Button>
-		<NavHamburger
-			data-testid="nav-hamburger"
-			class="md:flex"
-			onclick={() => (isNavOpen = !isNavOpen)}
-		/>
+		<NavHamburger data-testid="nav-hamburger" class="md:block! xl:hidden!" />
 	</div>
 
-	<NavUl hidden={!isNavOpen} slideParams={{ duration: 250, delay: 0 }} class="order-1" {activeUrl}>
-		<NavLi href="/" data-testid="nav-link-home" class="flex items-center !bg-transparent">
-			<FontAwesomeIcon class="me-2 h-4 w-4 text-gray-700 dark:text-gray-300" icon={faHouse} />
+	<NavUl
+		slideParams={{ duration: 250, delay: 0 }}
+		class="order-1 w-full xl:block xl:w-auto xl:flex-1"
+		classes={{
+			ul: 'flex flex-col p-4 mt-4 xl:flex-row xl:space-x-1 rtl:space-x-reverse xl:mt-0 xl:py-0 xl:text-sm xl:font-medium'
+		}}
+		{activeUrl}
+	>
+		<NavLi href="/" data-testid="nav-link-home" class="bg-transparent!">
 			<span
-				class="text-base text-black dark:text-gray-200 {activeUrl === '/'
-					? 'border-primary-500 border-b-2'
-					: ''}">Home</span
+				class="rounded-full px-3 py-1.5 text-sm transition-all {activeUrl === '/'
+					? 'bg-orange-100 font-medium text-gray-900 ring-1 ring-orange-300 dark:bg-orange-900/40 dark:text-white dark:ring-orange-600/60'
+					: 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'}"
+				><FontAwesomeIcon class="mr-1.5 h-3.5 w-3.5 opacity-60" icon={faHouse} />Home</span
 			>
 		</NavLi>
-		<NavLi
-			href="/configurations"
-			data-testid="nav-link-configurations"
-			class="flex items-center !bg-transparent"
-		>
-			<FontAwesomeIcon class="me-2 h-4 w-4 text-gray-700 dark:text-gray-300" icon={faServer} />
+		<NavLi href="/configurations" data-testid="nav-link-configurations" class="bg-transparent!">
 			<span
-				class="text-base text-black dark:text-gray-200 {activeUrl === '/configurations'
-					? 'border-primary-500 border-b-2'
-					: ''}">Configurations</span
+				class="rounded-full px-3 py-1.5 text-sm transition-all {activeUrl === '/configurations'
+					? 'bg-orange-100 font-medium text-gray-900 ring-1 ring-orange-300 dark:bg-orange-900/40 dark:text-white dark:ring-orange-600/60'
+					: 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'}"
+				><FontAwesomeIcon class="mr-1.5 h-3.5 w-3.5 opacity-60" icon={faList} />Configurations</span
 			>
 		</NavLi>
-		<NavLi href="/analyze" data-testid="nav-link-analyze" class="flex items-center !bg-transparent">
-			<FontAwesomeIcon class="me-2 h-4 w-4 text-gray-700 dark:text-gray-300" icon={faBinoculars} />
+		<NavLi href="/analyze" data-testid="nav-link-analyze" class="bg-transparent!">
 			<span
-				class="text-base text-black dark:text-gray-200 {activeUrl === '/analyze'
-					? 'border-primary-500 border-b-2'
-					: ''}">Analyze</span
+				class="rounded-full px-3 py-1.5 text-sm transition-all {activeUrl === '/analyze'
+					? 'bg-orange-100 font-medium text-gray-900 ring-1 ring-orange-300 dark:bg-orange-900/40 dark:text-white dark:ring-orange-600/60'
+					: 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'}"
+				><FontAwesomeIcon class="mr-1.5 h-3.5 w-3.5 opacity-60" icon={faServer} />Servers</span
 			>
 		</NavLi>
-		<NavLi
-			href="/cloud-status"
-			data-testid="nav-link-cloud-status"
-			class="flex items-center !bg-transparent"
-		>
-			<FontAwesomeIcon class="me-2 h-4 w-4 text-gray-700 dark:text-gray-300" icon={faCloud} />
+		<NavLi href="/cloud-status" data-testid="nav-link-cloud-status" class="bg-transparent!">
 			<span
-				class="text-base text-black dark:text-gray-200 {activeUrl === '/cloud-status'
-					? 'border-primary-500 border-b-2'
-					: ''}">Cloud</span
+				class="rounded-full px-3 py-1.5 text-sm transition-all {activeUrl === '/cloud-status'
+					? 'bg-orange-100 font-medium text-gray-900 ring-1 ring-orange-300 dark:bg-orange-900/40 dark:text-white dark:ring-orange-600/60'
+					: 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'}"
+				><FontAwesomeIcon class="mr-1.5 h-3.5 w-3.5 opacity-60" icon={faCloud} />Cloud</span
 			>
 		</NavLi>
-		{#if $session}
-			<NavLi
-				href="/alerts"
-				data-testid="nav-link-alerts"
-				class="flex items-center !bg-transparent"
-				onmouseenter={() => (isHoveringAlerts = true)}
-				onmouseleave={() => (isHoveringAlerts = false)}
+		<NavLi href="/statistics" data-testid="nav-link-statistics" class="bg-transparent!">
+			<span
+				class="rounded-full px-3 py-1.5 text-sm transition-all {activeUrl === '/statistics'
+					? 'bg-orange-100 font-medium text-gray-900 ring-1 ring-orange-300 dark:bg-orange-900/40 dark:text-white dark:ring-orange-600/60'
+					: 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'}"
+				><FontAwesomeIcon class="mr-1.5 h-3.5 w-3.5 opacity-60" icon={faChartLine} />Statistics</span
 			>
-				{#if isHoveringAlerts}
-					<FontAwesomeIcon class="me-2 h-4 w-4 text-orange-500" icon={faBell} shake />
-				{:else}
-					<FontAwesomeIcon class="me-2 h-4 w-4 text-orange-500" icon={faBell} />
-				{/if}
-				<span
-					class="text-base text-black dark:text-gray-200 {activeUrl === '/alerts'
-						? 'border-primary-500 border-b-2'
-						: ''}">Alerts</span
-				>
-			</NavLi>
-		{:else}
-			<NavLi
-				href="/statistics"
-				data-testid="nav-link-statistics"
-				class="flex items-center !bg-transparent"
-			>
-				<FontAwesomeIcon
-					class="me-2 h-4 w-4 text-gray-700 dark:text-gray-300"
-					icon={faChartSimple}
-				/>
-				<span
-					class="text-base text-black dark:text-gray-200 {activeUrl === '/statistics'
-						? 'border-primary-500 border-b-2'
-						: ''}">Statistics</span
-				>
-			</NavLi>
-			<NavLi href="/about" data-testid="nav-link-about" class="flex items-center !bg-transparent">
-				<FontAwesomeIcon
-					class="me-2 h-4 w-4 text-gray-700 dark:text-gray-300"
-					icon={faCircleInfo}
-				/>
-				<span
-					class="text-base text-black dark:text-gray-200 {activeUrl === '/about'
-						? 'border-primary-500 border-b-2'
-						: ''}">About</span
-				>
-			</NavLi>
-		{/if}
+		</NavLi>
 
 		{#if $session}
 			<!-- Settings only shown on mobile in navbar -->
-			<NavLi
-				href="/settings"
-				data-testid="nav-link-settings"
-				class="flex items-center !bg-transparent md:hidden"
-			>
-				<FontAwesomeIcon class="me-2 h-4 w-4 text-gray-700 dark:text-gray-300" icon={faCog} />
+			<NavLi href="/settings" data-testid="nav-link-settings" class="bg-transparent! xl:hidden">
 				<span
-					class="text-base text-black dark:text-gray-300 {activeUrl === '/settings'
-						? 'border-primary-500 border-b-2'
-						: ''}">Settings</span
+					class="rounded-full px-4 py-1.5 text-base transition-all {activeUrl === '/settings'
+						? 'bg-orange-100 font-medium text-gray-900 ring-1 ring-orange-300 dark:bg-orange-900/40 dark:text-white dark:ring-orange-600/60'
+						: 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'}"
+					>Settings</span
 				>
 			</NavLi>
 			<!-- Mobile only container for controls -->
 			<div
-				class="mt-2 flex items-center justify-between border-t p-2 md:hidden dark:border-gray-700"
+				class="mt-2 flex items-center justify-between border-t p-2 xl:hidden dark:border-gray-700"
 			>
 				<form
 					action="/auth/logout"
 					method="POST"
 					use:enhance={() => {
 						session.set(null);
-						return goto('/auth/logout');
+						return goto(resolve('/auth/logout'));
 					}}
-					class="mr-2 flex-grow"
+					class="mr-2 grow"
 				>
 					<Button
 						data-testid="nav-signout-mobile"
@@ -340,24 +276,24 @@
 						<FontAwesomeIcon class="me-2 h-4 w-4" icon={faRightFromBracket} /> Sign Out
 					</Button>
 				</form>
-				<!-- Use DarkMode component directly -->
-				<DarkMode />
+				<!-- Settings popup (includes dark mode) -->
+				<SettingsPopup />
 			</div>
 		{:else}
 			<!-- Mobile only container for controls -->
 			<div
-				class="mt-2 flex items-center justify-between border-t p-2 md:hidden dark:border-gray-700"
+				class="mt-2 flex items-center justify-between border-t p-2 xl:hidden dark:border-gray-700"
 			>
 				<Button
 					data-testid="nav-signin-mobile"
 					outline
-					class="mr-2 flex-grow bg-white dark:bg-inherit"
+					class="mr-2 grow bg-white dark:bg-inherit"
 					href="/auth/login"
 				>
 					<FontAwesomeIcon class="me-2 h-4 w-4" icon={faKey} /> Sign In
 				</Button>
-				<!-- Use DarkMode component directly -->
-				<DarkMode />
+				<!-- Settings popup (includes dark mode) -->
+				<SettingsPopup />
 			</div>
 		{/if}
 		<!-- Removed separate mobile DarkMode NavLi -->
@@ -366,7 +302,7 @@
 	<div
 		class="{isVisible
 			? 'fade-out-gradient'
-			: 'fade-in-gradient'} absolute inset-x-0 bottom-0 h-[50px] translate-y-[0px] overflow-hidden"
+			: 'fade-in-gradient'} absolute inset-x-0 bottom-0 h-[50px] translate-y-0 overflow-hidden"
 		style="background: radial-gradient(ellipse 80% 50px at 50% 100%, rgba(249, 115, 22, 0.15), transparent 60%); pointer-events: none;"
 	></div>
 </Navbar>
@@ -375,13 +311,13 @@
 <div class="relative h-[2px] w-full overflow-hidden">
 	<!-- Static bar, visible when animated bar is not -->
 	<div
-		class="absolute inset-0 h-[2px] bg-gradient-to-r from-transparent via-orange-500 to-transparent transition-opacity duration-300 {isVisible
+		class="absolute inset-0 h-[2px] bg-linear-to-r from-transparent via-orange-500 to-transparent transition-opacity duration-300 {isVisible
 			? 'opacity-0'
 			: 'opacity-100'}"
 	></div>
 	<!-- Animated bar -->
 	<div
-		class="absolute inset-0 left-[-100%] h-[2px] w-[300%] bg-gradient-to-r from-transparent via-orange-500 to-transparent bg-[length:33.33%_100%] bg-repeat-x transition-opacity duration-300 {isVisible
+		class="absolute inset-0 -left-full h-[2px] w-[300%] bg-linear-to-r from-transparent via-orange-500 to-transparent bg-size-[33.33%_100%] bg-repeat-x transition-opacity duration-300 {isVisible
 			? 'opacity-100'
 			: 'opacity-0'} {isAnimating ? 'animate-loading-bar' : ''}"
 	></div>

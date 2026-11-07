@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { ServerPriceStat } from '$lib/api/frontend/filter';
-	import { settingsStore } from '$lib/stores/settings';
+	import { settingsStore, currencySymbol, currentCurrency } from '$lib/stores/settings';
+	import { convertPrice } from '$lib/currency';
 	import { Chart, registerables } from 'chart.js';
 	import 'chartjs-adapter-date-fns';
 	import { Spinner } from 'flowbite-svelte';
@@ -29,7 +30,7 @@
 		tooltipShow = true // New prop to control tooltip
 	}: Props = $props();
 
-	let noResults = $state(false);
+	let noResults = $derived(Array.isArray(data) && data.length === 0);
 	let canvasElement: HTMLCanvasElement | null = $state(null);
 	let chartInstance: Chart | null = $state(null);
 	let isDarkMode = $state(
@@ -51,24 +52,26 @@
 	);
 	let selectedOption = $derived(vatOptions[validKey]);
 	let vatSuffix = $derived(
-		selectedOption.rate > 0 ? `(incl. ${(selectedOption.rate * 100).toFixed(0)}% VAT)` : '(net)'
+		selectedOption.rate > 0 ? `(incl. ${+(selectedOption.rate * 100).toFixed(1)}% VAT)` : '(net)'
 	);
 
 	// Price formatting function for tooltips and axes
-	function formatPrice(
+	function formatChartPrice(
 		value: number,
 		unit: string,
 		decimalPlaces: number, // Made required
 		includeSuffix: boolean = false // Moved includeSuffix after decimalPlaces for clarity
 	): string {
+		const symbol = $currencySymbol;
+		const converted = convertPrice(value, 'EUR', $currentCurrency);
 		let basePrice: string;
 		if (unit === 'perHour') {
 			// Calculate hourly price first, then format
-			const hourlyValue = value / (30 * 24);
-			basePrice = hourlyValue.toFixed(decimalPlaces) + ' €/h';
+			const hourlyValue = converted / (30 * 24);
+			basePrice = hourlyValue.toFixed(decimalPlaces) + ` ${symbol}/h`;
 		} else {
 			// Format monthly price directly
-			basePrice = value.toFixed(decimalPlaces) + ' €/mo';
+			basePrice = converted.toFixed(decimalPlaces) + ` ${symbol}/mo`;
 		}
 		return includeSuffix ? `${basePrice} ${vatSuffix}` : basePrice;
 	}
@@ -186,6 +189,8 @@
 		};
 
 		// Define tooltip colors based on theme
+		const tooltipBackgroundColor = isDarkMode ? 'rgba(17, 24, 39, 0.9)' : 'rgba(255, 255, 255, 0.95)'; // gray-900 dark, white light
+		const tooltipBorderColor = isDarkMode ? 'rgba(55, 65, 81, 0.8)' : 'rgba(209, 213, 219, 0.8)'; // gray-700 dark, gray-300 light
 		const tooltipTitleColor = isDarkMode ? '#E5E7EB' : '#1F2937'; // gray-200 dark, gray-800 light
 		const tooltipBodyColor = isDarkMode ? '#D1D5DB' : '#4B5563'; // gray-300 dark, gray-600 light
 
@@ -215,11 +220,12 @@
 						), // Dynamic tick amount
 						color: tickColor // Set tick color based on theme
 					},
-					// Cast grid to any to allow borderDash without TS error
 					grid: {
 						display: false, // Control visibility
 						color: gridColor, // Use dynamic grid color
 						borderDash: [5, 5] // Dashed grid lines - Moved here
+						// chart.js grid types don't expose borderDash, but runtime accepts it
+						// eslint-disable-next-line @typescript-eslint/no-explicit-any
 					} as any
 				},
 				yPrice: {
@@ -228,7 +234,7 @@
 					display: legendShow, // Control visibility
 					title: {
 						display: legendShow,
-						text: 'Price (€)',
+						text: `Price (${$currencySymbol})`,
 						color: tickColor // Use tickColor for both modes
 					},
 					ticks: {
@@ -238,17 +244,18 @@
 						callback: function (value) {
 							// Determine decimal places based on timeUnitPrice for ticks
 							const tickDecimalPlaces = timeUnitPrice === 'perHour' ? 4 : 0;
-							// Use the formatPrice function without the VAT suffix for the axis
-							return formatPrice(Number(value), timeUnitPrice, tickDecimalPlaces, false);
+							// Use the formatChartPrice function without the VAT suffix for the axis
+							return formatChartPrice(Number(value), timeUnitPrice, tickDecimalPlaces, false);
 						},
 						color: tickColor // Set tick color based on theme
 					},
 					beginAtZero: false, // Ensure axis doesn't start at 0
-					// Cast grid to any to allow borderDash without TS error
 					grid: {
 						drawOnChartArea: true, // Main grid lines
 						color: gridColor, // Use dynamic grid color
 						borderDash: [5, 5] // Dashed grid lines - Moved here
+						// chart.js grid types don't expose borderDash, but runtime accepts it
+						// eslint-disable-next-line @typescript-eslint/no-explicit-any
 					} as any
 				},
 				yVolume: {
@@ -281,11 +288,14 @@
 				},
 				tooltip: {
 					enabled: tooltipShow,
-					titleColor: tooltipTitleColor, // Set title color
-					bodyColor: tooltipBodyColor, // Set body color
+					backgroundColor: tooltipBackgroundColor,
+					borderColor: tooltipBorderColor,
+					borderWidth: 1,
+					titleColor: tooltipTitleColor,
+					bodyColor: tooltipBodyColor,
 					callbacks: {
 						// Custom tooltip label formatting
-						label: function (context: TooltipItem<any>) {
+						label: function (context: TooltipItem<'bar' | 'line'>) {
 							let label = context.dataset.label || '';
 							if (label) {
 								label += ': ';
@@ -295,8 +305,8 @@
 								if (context.dataset.label === 'Price') {
 									// Determine decimal places based on timeUnitPrice for tooltips
 									const tooltipDecimalPlaces = timeUnitPrice === 'perHour' ? 4 : 2;
-									// Use formatPrice with VAT suffix for tooltip
-									label += formatPrice(value, timeUnitPrice, tooltipDecimalPlaces, true);
+									// Use formatChartPrice with VAT suffix for tooltip
+									label += formatChartPrice(value, timeUnitPrice, tooltipDecimalPlaces, true);
 								} else if (context.dataset.label === 'Volume') {
 									label += value.toFixed(0);
 								} else {
@@ -316,23 +326,19 @@
 			// Doing this once is usually sufficient, but safe to do before creation
 			Chart.register(...registerables);
 			chartInstance = new Chart(ctx, {
-				// Use 'any' temporarily if strict type checking causes issues with mixed types
-				// Alternatively, define a more precise combined type if needed.
+				// Mixed bar+line: Chart.js strict types don't cover mixed options cleanly
 				type: 'bar', // Base type, datasets specify their own
 				data: chartData,
-				options: chartOptions as any // Use 'as any' to bypass strict type checking for mixed chart types if necessary
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				options: chartOptions as any
 			});
 		} else {
 			// Update by re-assigning the data and rebuilt options
 			chartInstance.data = chartData;
-			chartInstance.options = chartOptions as any; // Re-assign the whole options object
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			chartInstance.options = chartOptions as any;
 			chartInstance.update('none'); // 'none' mode skips animations for faster theme switching
 		}
-	});
-
-	// Update noResults state
-	$effect(() => {
-		noResults = Array.isArray(data) && data.length === 0;
 	});
 
 	// Cleanup chart instance on component destroy
@@ -346,7 +352,7 @@
 
 <div class="relative h-full w-full" data-testid="server-pricechart">
 	<!-- Apply blur/pointer events based on loading or no results -->
-	<div class="h-full w-full {loading || noResults ? 'pointer-events-none blur-sm' : ''}">
+	<div class="h-full w-full {loading || noResults ? 'pointer-events-none blur-xs' : ''}">
 		<canvas bind:this={canvasElement}></canvas>
 	</div>
 

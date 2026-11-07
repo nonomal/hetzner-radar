@@ -6,10 +6,11 @@ export interface PriceAlert {
   user_id: string;
   name: string;
   filter: string;
-  price: string;
+  price: number;
   vat_rate: number; // Added VAT rate
   email_notifications: boolean;
   discord_notifications: boolean;
+  webhook_notifications: boolean;
   created_at: Date;
 }
 
@@ -17,9 +18,14 @@ export interface PriceAlertHistory {
   id: string;
   user_id: string;
   alert_id: string;
+  name: string;
+  filter: string;
+  price: number;
+  trigger_price: number;
   vat_rate: number; // Added VAT rate
   email_notifications: boolean;
   discord_notifications: boolean;
+  webhook_notifications: boolean;
   triggered_at: Date;
 }
 
@@ -28,16 +34,50 @@ export interface UserAlerts {
   triggeredResults: PriceAlertHistory[];
 }
 
-function parsePriceAlert(raw: unknown): PriceAlert {
+type PriceAlertRow = {
+  id: string;
+  user_id: string;
+  name: string;
+  filter: string;
+  price: number;
+  vat_rate: number;
+  email_notifications: number | boolean;
+  discord_notifications: number | boolean;
+  webhook_notifications: number | boolean;
+  created_at: string;
+};
+
+type PriceAlertHistoryRow = {
+  id: string;
+  user_id: string;
+  alert_id: string;
+  name: string;
+  filter: string;
+  price: number;
+  trigger_price: number;
+  vat_rate: number;
+  email_notifications: number | boolean;
+  discord_notifications: number | boolean;
+  webhook_notifications: number | boolean;
+  triggered_at: string;
+};
+
+function parsePriceAlert(raw: PriceAlertRow): PriceAlert {
   return {
     ...raw,
+    email_notifications: Boolean(raw.email_notifications),
+    discord_notifications: Boolean(raw.discord_notifications),
+    webhook_notifications: Boolean(raw.webhook_notifications),
     created_at: new Date(raw.created_at),
   };
 }
 
-function parsePriceAlertHistory(raw: unknown): PriceAlertHistory {
+function parsePriceAlertHistory(raw: PriceAlertHistoryRow): PriceAlertHistory {
   return {
     ...raw,
+    email_notifications: Boolean(raw.email_notifications),
+    discord_notifications: Boolean(raw.discord_notifications),
+    webhook_notifications: Boolean(raw.webhook_notifications),
     triggered_at: new Date(raw.triggered_at),
   };
 }
@@ -51,14 +91,14 @@ export async function getAlertsForUser(
       "SELECT * FROM price_alert WHERE user_id = ? ORDER BY created_at DESC",
     )
     .bind(userId)
-    .all();
+    .all<PriceAlertRow>();
 
   const triggeredResultsRaw = await db
     .prepare(
       "SELECT * FROM price_alert_history WHERE user_id = ? ORDER BY triggered_at DESC LIMIT 10",
     )
     .bind(userId)
-    .all();
+    .all<PriceAlertHistoryRow>();
 
   const activeResults: PriceAlert[] =
     activeResultsRaw.results.map(parsePriceAlert);
@@ -80,7 +120,7 @@ export async function getAlertForUser(
   const result = await db
     .prepare("SELECT * FROM price_alert WHERE user_id = ? AND filter = ?")
     .bind(userId, filter)
-    .first();
+    .first<PriceAlertRow>();
 
   if (!result) {
     return null;
@@ -98,7 +138,7 @@ export async function isBelowMaxAlerts(
     .bind(userId)
     .first<{ count: number }>();
 
-  return ((result as unknown as { count: number })?.count ?? 0) < MAX_ALERTS;
+  return (result?.count ?? 0) < MAX_ALERTS;
 }
 
 export async function createAlert(
@@ -110,6 +150,7 @@ export async function createAlert(
   vatRate: number,
   emailNotifications: boolean = true,
   discordNotifications: boolean = false,
+  webhookNotifications: boolean = false,
 ): Promise<void> {
   try {
     // Convert price from string to integer (cents)
@@ -120,7 +161,7 @@ export async function createAlert(
 
     await db
       .prepare(
-        "INSERT INTO price_alert (user_id, name, filter, price, vat_rate, includes_ipv4_cost, email_notifications, discord_notifications) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO price_alert (user_id, name, filter, price, vat_rate, includes_ipv4_cost, email_notifications, discord_notifications, webhook_notifications) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .bind(
         userId,
@@ -128,14 +169,17 @@ export async function createAlert(
         filter,
         priceInt,
         vatRate,
-        true,
+        true, // includes_ipv4_cost defaults to true for new alerts
         emailNotifications,
         discordNotifications,
-      ) // Default to true for new alerts
+        webhookNotifications,
+      )
       .run();
   } catch (error) {
     console.error(`Failed to create alert for user ${userId}:`, error);
-    throw new Error("Could not create alert. Please try again later.");
+    throw new Error("Could not create alert. Please try again later.", {
+      cause: error,
+    });
   }
 }
 
@@ -147,6 +191,7 @@ export async function updateAlert(
   price: string,
   emailNotifications?: boolean,
   discordNotifications?: boolean,
+  webhookNotifications?: boolean,
 ): Promise<void> {
   try {
     // Convert price from string to integer (cents)
@@ -167,11 +212,15 @@ export async function updateAlert(
       sql += ", discord_notifications = ?";
       params.push(discordNotifications ? 1 : 0);
     }
+    if (webhookNotifications !== undefined) {
+      sql += ", webhook_notifications = ?";
+      params.push(webhookNotifications ? 1 : 0);
+    }
 
     sql += " WHERE user_id = ? AND id = ?";
     params.push(userId, alertId);
 
-    const result = await db
+    await db
       .prepare(sql)
       .bind(...params)
       .run();
@@ -180,7 +229,9 @@ export async function updateAlert(
       `Failed to update alert ${alertId} for user ${userId}:`,
       error,
     );
-    throw new Error("Could not update alert. Please try again later.");
+    throw new Error("Could not update alert. Please try again later.", {
+      cause: error,
+    });
   }
 }
 
@@ -190,7 +241,7 @@ export async function deleteAlert(
   userId: string,
 ): Promise<void> {
   try {
-    const result = await db
+    await db
       .prepare("DELETE FROM price_alert WHERE user_id = ? AND id = ?")
       .bind(userId, alertId)
       .run();
@@ -199,6 +250,8 @@ export async function deleteAlert(
       `Failed to delete alert ${alertId} for user ${userId}:`,
       error,
     );
-    throw new Error("Could not delete alert. Please try again later.");
+    throw new Error("Could not delete alert. Please try again later.", {
+      cause: error,
+    });
   }
 }

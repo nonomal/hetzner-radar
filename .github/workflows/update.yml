@@ -1,23 +1,22 @@
-name: Update Database and Push
+name: Update Database (Incremental)
 
 on:
+  schedule:
+    # Run every 15 minutes, offset from the busy hour boundary.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 jobs:
-  build_and_deploy_db:
+  update_db:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout data
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
-        with:
-          ref: data
       - name: Checkout repo
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: 3.11
+          python-version: "3.14"
 
       - name: Install Poetry
         run: pip install poetry
@@ -25,23 +24,63 @@ jobs:
       - name: Install dependencies
         run: cd scripts && poetry install
 
-      - name: Run import script
+      - name: Download existing database from R2
+        id: download
+        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4
+        with:
+          # --remote is required: wrangler defaults `r2 object` to LOCAL storage,
+          # which silently returns an empty file ("key does not exist").
+          command: r2 object get server-radar/sb.duckdb -f static/sb.duckdb.wasm -J eu --remote
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          # Pin wrangler so a future version can't silently change command defaults.
+          wranglerVersion: "4.101.0"
+        continue-on-error: true # First run won't have existing DB
+
+      - name: Verify downloaded database
         run: |
-          git worktree add data data
-          cd scripts && poetry run python import.py ../data ../static/sb.duckdb.wasm
+          # Fail fast (and preserve the good R2 object — uploads are gated on
+          # success) if the download didn't produce a valid DuckDB file, instead
+          # of crashing later with a confusing error or uploading garbage.
+          if [ ! -s static/sb.duckdb.wasm ] || [ "$(stat -c%s static/sb.duckdb.wasm)" -lt 100000 ]; then
+            echo "::error::R2 download produced a missing/too-small database file." \
+                 "Check the CLOUDFLARE_API_TOKEN secret and that 'r2 object get' uses --remote."
+            exit 1
+          fi
+
+      - name: Run incremental update
+        id: update
+        run: |
+          cd scripts && poetry run python update_incremental.py ../static/sb.duckdb.wasm 90
+          # Script exits with code 2 if validation fails - this will fail the step
+
+      - name: Backup current DB before upload
+        if: success()
+        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4
+        with:
+          # Keep a rolling backup - overwrites previous backup each time
+          command: r2 object put server-radar/sb.duckdb.backup -f static/sb.duckdb.wasm -J eu --remote
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          wranglerVersion: "4.101.0"
+        continue-on-error: true # Don't fail if backup fails
 
       - name: Deploy DB to R2
-        uses: cloudflare/wrangler-action@da0e0dfe58b7a431659754fdf3f186c529afbe65 # v3
+        if: success()
+        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4
         with:
-          command: r2 object put server-radar/sb.duckdb -f static/sb.duckdb.wasm -J eu
+          command: r2 object put server-radar/sb.duckdb -f static/sb.duckdb.wasm -J eu --remote
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          wranglerVersion: "4.101.0"
 
-      # NOTE: Auction alert processing moved to worker (AuctionImportDO)
-      # Worker imports auction data automatically every 5 minutes from Hetzner API
-      # The /push endpoint has been removed as it's no longer needed
-      #
-      # Previous step (now deprecated):
-      # - name: Push new data to worker
-      #   run: cd scripts && poetry run python push.py ../static/sb.duckdb.wasm
-      #   env:
-      #     API_KEY: ${{ secrets.API_KEY }}
+  notify_failure:
+    runs-on: ubuntu-latest
+    needs: update_db
+    if: failure() && github.ref == 'refs/heads/main'
+    steps:
+      - name: Send ntfy.sh notification
+        run: |
+          curl \
+            -H "Title: Server Radar DB update failure" \
+            -H "Priority: urgent" \
+            -H "Tags: warning" \
+            -d "The incremental DB update failed." \
+            ntfy.sh/7vGYCNtEtfklA8Wx-wcrawl

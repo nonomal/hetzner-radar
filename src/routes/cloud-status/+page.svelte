@@ -5,12 +5,12 @@
 	import 'leaflet/dist/leaflet.css';
 	import type L from 'leaflet';
 	import CloudAlertModal from '$lib/components/CloudAlertModal.svelte';
+	import type { CloudAvailabilityAlert } from '$lib/api/backend/cloud-alerts';
 	import CloudAvailabilityChart from '$lib/components/CloudAvailabilityChart.svelte';
-	import { invalidateAll, goto } from '$app/navigation';
+	import { invalidate, invalidateAll, goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	// import QuickStat from '$lib/components/QuickStat.svelte';
-	import { fade as _fade, slide as _slide } from 'svelte/transition';
-	import { formatRelativeTime, getAvailabilityRecency } from '$lib/util';
+	import { formatRelativeTime, getAvailabilityRecency, jsonLdSafe } from '$lib/util';
 	import {
 		Table,
 		TableHead,
@@ -21,15 +21,11 @@
 		Badge,
 		Tooltip,
 		Spinner,
-		P,
-		Heading,
 		Button,
 		Input,
 		Select,
 		Toggle,
-		Card,
-		ButtonGroup,
-		Label
+		ButtonGroup
 	} from 'flowbite-svelte';
 	import {
 		CheckCircleSolid,
@@ -40,14 +36,18 @@
 		QuestionCircleSolid,
 		ChevronDownOutline,
 		ChevronRightOutline,
+		CloseOutline,
 		FilterSolid
 	} from 'flowbite-svelte-icons';
+	import PageHero from '$lib/components/PageHero.svelte';
+	import PageInsights from '$lib/components/PageInsights.svelte';
+	import { SUPPORTED_VS_AVAILABLE_NOTE } from './insights';
 
 	const { data }: { data: PageData } = $props();
 
 	// Cloud alert modal state
 	let showCloudAlertModal = $state(false);
-	let editingCloudAlert = $state<any>(null);
+	let editingCloudAlert = $state<CloudAvailabilityAlert | null>(null);
 
 	// Get initial filter values from URL query parameters
 	const params = $page.url.searchParams;
@@ -55,33 +55,80 @@
 	const initialShowRecentlyAvailable = params.get('recent') === 'true';
 	const initialArchitectureFilter = params.get('arch') || 'all';
 	const initialCpuTypeFilter = params.get('cpu') || 'all';
+	const initialCategoryFilter = params.get('category') || 'all';
 	const initialSearchQuery = params.get('search') || '';
-	
-	// Feature flag from URL
-	const enableAvailabilityPatterns = params.get('timeline') === 'true';
+
+	// Which slice of the grid the historic heatmap below the table is showing.
+	// Set by clicking a server-type row, a location column, or a single cell.
+	type HistScope =
+		| { kind: 'location'; locationId: number }
+		| { kind: 'serverType'; serverTypeId: number }
+		| { kind: 'pair'; serverTypeId: number; locationId: number };
+
+	// `hist` is serialised as `st:<id>`, `loc:<id>`, or `st:<id>,loc:<id>`.
+	function parseHistScope(raw: string | null): HistScope | null {
+		if (!raw) return null;
+		let serverTypeId: number | undefined;
+		let locationId: number | undefined;
+		for (const part of raw.split(',')) {
+			const [key, value] = part.split(':');
+			const id = Number(value);
+			if (!Number.isFinite(id)) continue;
+			if (key === 'st') serverTypeId = id;
+			if (key === 'loc') locationId = id;
+		}
+		if (serverTypeId !== undefined && locationId !== undefined) {
+			return { kind: 'pair', serverTypeId, locationId };
+		}
+		if (serverTypeId !== undefined) return { kind: 'serverType', serverTypeId };
+		if (locationId !== undefined) return { kind: 'location', locationId };
+		return null;
+	}
+
+	function serialiseHistScope(scope: HistScope): string {
+		switch (scope.kind) {
+			case 'location':
+				return `loc:${scope.locationId}`;
+			case 'serverType':
+				return `st:${scope.serverTypeId}`;
+			case 'pair':
+				return `st:${scope.serverTypeId},loc:${scope.locationId}`;
+		}
+	}
+
+	const initialHistScope = parseHistScope(params.get('hist'));
+	const rawInitialRange = params.get('range');
+	const initialRange: '24h' | '7d' | '30d' =
+		rawInitialRange === '24h' || rawInitialRange === '30d' ? rawInitialRange : '7d';
+
+	const CATEGORY_LABELS: Record<string, string> = {
+		regular_purpose: 'Regular Purpose',
+		general_purpose: 'General Purpose',
+		cost_optimized: 'Cost Optimized',
+		storage_optimized: 'Storage Optimized'
+	};
 
 	// Filter states
 	let showAvailableOnly = $state(initialShowAvailableOnly);
 	let showRecentlyAvailable = $state(initialShowRecentlyAvailable);
 	let architectureFilter = $state(initialArchitectureFilter);
 	let cpuTypeFilter = $state(initialCpuTypeFilter);
+	let categoryFilter = $state(initialCategoryFilter);
 	let searchQuery = $state(initialSearchQuery);
 
 	// Collapsed groups state
 	let collapsedGroups = $state(new Set<string>());
-	
-	// Availability patterns state
-	let showAvailabilityPatterns = $state(false);
-	let availabilityViewMode = $state<'location' | 'serverType'>('location');
-	let selectedPatternLocationId = $state<number | undefined>();
-	let selectedPatternServerTypeId = $state<number | undefined>();
-	let patternDateRange = $state<'24h' | '7d' | '30d'>('7d');
-	let patternGranularity = $state<'hour' | 'day' | 'week'>('hour');
+
+	// Historic heatmap state
+	let histScope = $state<HistScope | null>(initialHistScope);
+	let patternDateRange = $state<'24h' | '7d' | '30d'>(initialRange);
+	let histPanelElement = $state<HTMLElement | null>(null);
 
 	// Update URL when filters change
 	$effect(() => {
 		if (!browser) return;
-		
+
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity
 		const params = new URLSearchParams();
 		
 		// Only add parameters if they differ from defaults
@@ -89,13 +136,18 @@
 		if (showRecentlyAvailable) params.set('recent', 'true');
 		if (architectureFilter !== 'all') params.set('arch', architectureFilter);
 		if (cpuTypeFilter !== 'all') params.set('cpu', cpuTypeFilter);
+		if (categoryFilter !== 'all') params.set('category', categoryFilter);
 		if (searchQuery) params.set('search', searchQuery);
-		
+		if (histScope) params.set('hist', serialiseHistScope(histScope));
+		if (histScope && patternDateRange !== '7d') params.set('range', patternDateRange);
+		if (histScope && effectiveHistOffset > 0) params.set('off', String(effectiveHistOffset));
+
 		// Construct the new URL
 		const newUrl = params.toString() ? `?${params.toString()}` : $page.url.pathname;
 		
 		// Update the URL without triggering navigation
 		if ($page.url.search !== (params.toString() ? `?${params.toString()}` : '')) {
+			 
 			goto(newUrl, { replaceState: true, keepFocus: true, noScroll: true });
 		}
 	});
@@ -114,29 +166,119 @@
 			name: `${loc.city}, ${loc.country} (${loc.name})`
 		})) || []
 	);
+
+	const categoryOptions = $derived(
+		(() => {
+			if (!data.statusData?.serverTypes) return [];
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
+			const categories = new Set<string>();
+			data.statusData.serverTypes.forEach((st) => {
+				if (st.category) {
+					categories.add(st.category);
+				}
+			});
+			return Array.from(categories)
+				.sort((a, b) => formatCategory(a).localeCompare(formatCategory(b)))
+				.map((category) => ({ value: category, name: formatCategory(category) }));
+		})()
+	);
 	
-	// Compute date ranges for patterns
-	const patternDateRanges = $derived(() => {
-		const now = new Date();
-		const ranges = {
-			'24h': {
-				start: new Date(now.getTime() - 24 * 60 * 60 * 1000),
-				end: now,
-				granularity: 'hour' as const
-			},
-			'7d': {
-				start: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
-				end: now,
-				granularity: 'hour' as const
-			},
-			'30d': {
-				start: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000),
-				end: now,
-				granularity: 'day' as const
-			}
-		};
-		return ranges[patternDateRange];
+	const RANGE_SPANS = {
+		'24h': { ms: 24 * 60 * 60 * 1000, granularity: 'hour' as const },
+		'7d': { ms: 7 * 24 * 60 * 60 * 1000, granularity: 'hour' as const },
+		'30d': { ms: 30 * 24 * 60 * 60 * 1000, granularity: 'day' as const }
+	};
+
+	// Analytics Engine only retains ~30 days of transitions, so stepping further
+	// back than that would just render empty windows.
+	const RETAINED_MS = 30 * 24 * 60 * 60 * 1000;
+
+	// How many whole windows back from now we are currently showing. 0 = live.
+	let histOffset = $state(Math.max(0, Number(params.get('off')) || 0));
+
+	const maxHistOffset = $derived(
+		Math.max(0, Math.floor(RETAINED_MS / RANGE_SPANS[patternDateRange].ms) - 1)
+	);
+
+	// Clamped here rather than on assignment, so a hand-edited `off=` in the URL
+	// (or one left over from a wider range) can't point outside retained history.
+	const effectiveHistOffset = $derived(Math.min(Math.max(0, histOffset), maxHistOffset));
+
+	// One object per (range, offset) change — not a function, so the three template
+	// reads can't each land on a slightly different `now`.
+	const patternRange = $derived.by(() => {
+		const { ms, granularity } = RANGE_SPANS[patternDateRange];
+		const end = new Date(Date.now() - effectiveHistOffset * ms);
+		return { start: new Date(end.getTime() - ms), end, granularity };
 	});
+
+	function stepHistWindow(direction: -1 | 1) {
+		// -1 goes further into the past, so it increases the offset.
+		histOffset = Math.min(maxHistOffset, Math.max(0, histOffset - direction));
+	}
+
+	// Changing the window size or the selection invalidates the current offset.
+	function selectRange(range: '24h' | '7d' | '30d') {
+		patternDateRange = range;
+		histOffset = 0;
+	}
+
+	// The grid axes the current historic scope touches: used both to pass ids down
+	// to the chart and to highlight the active row/column/cell in the table.
+	const histServerTypeId = $derived(
+		histScope && histScope.kind !== 'location' ? histScope.serverTypeId : undefined
+	);
+	const histLocationId = $derived(
+		histScope && histScope.kind !== 'serverType' ? histScope.locationId : undefined
+	);
+
+	const histScopeLabel = $derived.by(() => {
+		if (!histScope) return '';
+		const st = data.statusData?.serverTypes.find((s) => s.id === histServerTypeId);
+		const loc = data.statusData?.locations.find((l) => l.id === histLocationId);
+		const stLabel = st ? st.name.toUpperCase() : null;
+		const locLabel = loc ? `${loc.city}, ${loc.country}` : null;
+		switch (histScope.kind) {
+			case 'location':
+				return locLabel ?? 'Location';
+			case 'serverType':
+				return stLabel ?? 'Server type';
+			case 'pair':
+				return [stLabel, locLabel].filter(Boolean).join(' in ');
+		}
+	});
+
+	// Clicking the active target again turns the historic view back off.
+	function setHistScope(next: HistScope) {
+		const same =
+			histScope?.kind === next.kind &&
+			histServerTypeId === (next.kind === 'location' ? undefined : next.serverTypeId) &&
+			histLocationId === (next.kind === 'serverType' ? undefined : next.locationId);
+		histScope = same ? null : next;
+		histOffset = 0;
+		if (histScope) {
+			// No-op when the panel is already on screen, which it usually is since it
+			// sits directly under the table.
+			requestAnimationFrame(() =>
+				histPanelElement?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+			);
+		}
+	}
+
+	function highlightClass(locationId?: number, serverTypeId?: number): string {
+		if (!histScope) return '';
+		const rowMatch = serverTypeId === undefined || histServerTypeId === serverTypeId;
+		const colMatch = locationId === undefined || histLocationId === locationId;
+		// A cell only lights up when both axes match; a header when its own axis does.
+		if (!rowMatch || !colMatch) return '';
+		if (histScope.kind === 'pair' && locationId !== undefined && serverTypeId !== undefined) {
+			return 'ring-2 ring-inset ring-orange-500 dark:ring-orange-400';
+		}
+		const ownAxisSelected =
+			(serverTypeId !== undefined && histServerTypeId === serverTypeId) ||
+			(locationId !== undefined && histLocationId === locationId);
+		return ownAxisSelected ? 'ring-1 ring-inset ring-orange-400/60' : '';
+	}
 
 	function openCreateAlertModal() {
 		editingCloudAlert = null;
@@ -161,11 +303,15 @@
 		disk: number;
 		cpu_type: 'shared' | 'dedicated';
 		architecture: string;
+		category: string;
+		storageType: 'local' | 'network';
 		deprecated: boolean;
+		isDeprecated?: boolean;
 	}
 
 	const groupedServerTypes = $derived(
 		(() => {
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
 			const groups = new Map<string, Map<string, ServerTypeInfo[]>>();
 			if (!data.statusData?.serverTypes) {
 				return groups;
@@ -231,9 +377,10 @@
 		(() => {
 			if (!data.statusData) return null;
 
-			let totalSupported = 0;
 			let totalAvailable = 0;
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
 			const locationStats = new Map();
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
 			const serverTypeAvailability = new Map();
 
 			// Calculate stats for non-deprecated server types only
@@ -249,15 +396,13 @@
 					activeServerTypes.some((st) => st.id === id)
 				).length;
 				// Only count as available if it's active AND has been seen available at least once
-				// We need to check all active supported types, not just those in availableTypes
-				const activeAvailableCount = activeSupportedCount > 0
-					? supportedTypes.filter((id) =>
-							activeServerTypes.some((st) => st.id === id) &&
-							getLastSeenAvailable(location.id, id) !== null
-					  ).length
-					: 0;
+				// Check only the types that are marked as available by the API
+				const activeAvailableCount = availableTypes.filter(
+					(id: number) =>
+						activeServerTypes.some((st) => st.id === id) &&
+						getLastSeenAvailable(location.id, id) !== null
+				).length;
 
-				totalSupported += activeSupportedCount;
 				totalAvailable += activeAvailableCount;
 
 				locationStats.set(location.id, {
@@ -265,8 +410,8 @@
 					supported: activeSupportedCount,
 					available: activeAvailableCount,
 					percentage:
-						activeSupportedCount > 0
-							? Math.round((activeAvailableCount / activeSupportedCount) * 100)
+						totalActiveTypes > 0
+							? Math.round((activeAvailableCount / totalActiveTypes) * 100)
 							: 0
 				});
 			});
@@ -297,7 +442,9 @@
 
 			return {
 				overallPercentage:
-					totalSupported > 0 ? Math.round((totalAvailable / totalSupported) * 100) : 0,
+					totalActiveTypes > 0 && data.statusData.locations.length > 0
+						? Math.round((totalAvailable / (totalActiveTypes * data.statusData.locations.length)) * 100)
+						: 0,
 				bestLocation: sortedLocations[0],
 				worstLocation: sortedLocations[sortedLocations.length - 1],
 				mostScarce: sortedServerTypes[0],
@@ -314,6 +461,7 @@
 		(() => {
 			if (!groupedServerTypes) return new Map();
 
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
 			const filtered = new Map();
 
 			groupedServerTypes.forEach((cpuGroups, architecture) => {
@@ -322,6 +470,7 @@
 					return;
 				}
 
+				// eslint-disable-next-line svelte/prefer-svelte-reactivity
 				const filteredCpuGroups = new Map();
 
 				cpuGroups.forEach((serverTypes, cpuType) => {
@@ -332,6 +481,11 @@
 
 					// Apply search and availability filters
 					const filteredServerTypes = serverTypes.filter((serverType) => {
+						// Category filter
+						if (categoryFilter !== 'all' && serverType.category !== categoryFilter) {
+							return false;
+						}
+
 						// Search filter
 						if (searchQuery && !serverType.name.toLowerCase().includes(searchQuery.toLowerCase())) {
 							return false;
@@ -384,7 +538,13 @@
 		} else {
 			collapsedGroups.add(key);
 		}
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity
 		collapsedGroups = new Set(collapsedGroups);
+	}
+
+	function formatCategory(category: string | null | undefined): string {
+		if (!category) return 'Unknown';
+		return CATEGORY_LABELS[category] ?? category.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
 	}
 
 	function expandAll() {
@@ -535,7 +695,8 @@
 		currentTileLayer = L_Instance.tileLayer(tileUrl, {
 			attribution: tileAttribution,
 			maxZoom: 18, // Standard max zoom
-			minZoom: 2 // Prevent zooming out too far
+			minZoom: 2, // Prevent zooming out too far
+			referrerPolicy: 'strict-origin-when-cross-origin' // Required by OSM tile usage policy
 		}).addTo(map);
 	}
 
@@ -543,6 +704,8 @@
 		if (browser) {
 			L_Instance = await import('leaflet'); // Store L instance
 
+			// Leaflet's private _getIconUrl isn't in its public type definitions
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			delete (L_Instance.Icon.Default.prototype as any)._getIconUrl;
 			L_Instance.Icon.Default.mergeOptions({
 				iconRetinaUrl: '/node_modules/leaflet/dist/images/marker-icon-2x.png',
@@ -647,15 +810,192 @@
 		L_Instance = null; // Clear L instance
 		currentTileLayer = null;
 	});
+
+	// Keep an open tab current: availability windows can close within minutes.
+	const REFRESH_INTERVAL_MS = 60_000;
+	let lastRefreshAt = Date.now();
+	let refreshing = false;
+
+	async function refreshStatus() {
+		if (refreshing || document.hidden) return;
+		refreshing = true;
+		try {
+			// A failed invalidate swaps this page for an error screen, or reloads into
+			// the browser's offline page, so only refresh when the site is reachable.
+			const probe = await fetch('/robots.txt', { method: 'HEAD', cache: 'no-store' });
+			if (!probe.ok) return;
+			lastRefreshAt = Date.now();
+			await invalidate('app:cloud-status');
+		} catch {
+			// Offline: the next tick tries again.
+		} finally {
+			refreshing = false;
+		}
+	}
+
+	$effect(() => {
+		const timer = setInterval(refreshStatus, REFRESH_INTERVAL_MS);
+		const onVisibilityChange = () => {
+			if (Date.now() - lastRefreshAt >= REFRESH_INTERVAL_MS) refreshStatus();
+		};
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		return () => {
+			clearInterval(timer);
+			document.removeEventListener('visibilitychange', onVisibilityChange);
+		};
+	});
+
+	// Same URL shape as the Create buttons on hetzner.com's own pricing pages.
+	function consoleCreateUrl(serverType: string, location: string): string {
+		return `https://console.hetzner.com/create/server?type=${serverType}&useIPv4=true&useIPv6=false&usePrivateNet=false&location=${location}`;
+	}
+
+	// JSON-LD: BreadcrumbList + Dataset describing what the page actually shows.
+	const locationCount = $derived(data.statusData?.locations?.length ?? 0);
+	const serverTypeCount = $derived(data.statusData?.serverTypes?.length ?? 0);
+
+	const breadcrumbJsonLd = {
+		'@context': 'https://schema.org',
+		'@type': 'BreadcrumbList',
+		itemListElement: [
+			{
+				'@type': 'ListItem',
+				position: 1,
+				name: 'Home',
+				item: 'https://radar.iodev.org/'
+			},
+			{
+				'@type': 'ListItem',
+				position: 2,
+				name: 'Cloud Status',
+				item: 'https://radar.iodev.org/cloud-status'
+			}
+		]
+	};
+
+	const datasetJsonLd = $derived({
+		'@context': 'https://schema.org',
+		'@type': 'Dataset',
+		name: 'Hetzner Cloud Server Availability',
+		description:
+			'Live availability of Hetzner Cloud server types across every Hetzner Cloud location, polled directly from the public Hetzner Cloud API once per minute. Tracks which server types are supported per location, which are currently in stock, and how availability changes over the past 24 hours, 7 days, and 30 days.',
+		url: 'https://radar.iodev.org/cloud-status',
+		isAccessibleForFree: true,
+		keywords: [
+			'Hetzner Cloud',
+			'cloud server availability',
+			'cloud server stock',
+			'Hetzner availability',
+			'cloud datacenter status'
+		],
+		creator: {
+			'@type': 'Person',
+			name: 'Simon Elsbrock',
+			url: 'https://radar.iodev.org/about'
+		},
+		temporalCoverage: 'P30D',
+		variableMeasured: [
+			{
+				'@type': 'PropertyValue',
+				name: 'Availability',
+				description:
+					'Whether a given server type is currently in stock at a given Hetzner Cloud location.'
+			},
+			{
+				'@type': 'PropertyValue',
+				name: 'Support',
+				description:
+					'Whether a given server type is offered at a given location, regardless of current stock.'
+			},
+			{
+				'@type': 'PropertyValue',
+				name: 'Last seen available',
+				description:
+					'Timestamp of the most recent observation showing a given location/server-type as in stock.'
+			},
+			{
+				'@type': 'PropertyValue',
+				name: 'Availability pattern over time',
+				description:
+					'Hourly or daily availability history per location or per server type over 24h, 7d, or 30d windows.'
+			}
+		]
+	});
 </script>
 
-<div class="p-4 dark:text-gray-100">
-	<Heading tag="h1" class="mt-4 mb-4 text-center text-3xl font-bold dark:text-gray-100"
-		>Cloud Server Availability</Heading
-	>
-	<P class="mb-4 text-center text-lg text-gray-600 dark:text-gray-400">
-		Track the real-time availability of Hetzner Cloud server types across different locations.
-	</P>
+<svelte:head>
+	<title>Hetzner Cloud Availability & Stock Tracker — Server Radar</title>
+	<meta
+		name="description"
+		content="Live Hetzner Cloud server availability across every location. See which CPX, CCX, CAX and other types are in stock right now, plus 30-day patterns."
+	/>
+	<link rel="canonical" href="https://radar.iodev.org/cloud-status" />
+
+	<!-- Open Graph -->
+	<meta property="og:type" content="website" />
+	<meta property="og:url" content="https://radar.iodev.org/cloud-status" />
+	<meta property="og:title" content="Hetzner Cloud Availability & Stock Tracker — Server Radar" />
+	<meta
+		property="og:description"
+		content="Live Hetzner Cloud server availability across every location. See which CPX, CCX, CAX and other types are in stock right now, plus 30-day patterns."
+	/>
+	<meta property="og:image" content="https://radar.iodev.org/og-image.webp" />
+
+	<!-- Twitter -->
+	<meta name="twitter:card" content="summary_large_image" />
+	<meta name="twitter:title" content="Hetzner Cloud Availability & Stock Tracker — Server Radar" />
+	<meta
+		name="twitter:description"
+		content="Live Hetzner Cloud server availability across every location. See which CPX, CCX, CAX and other types are in stock right now, plus 30-day patterns."
+	/>
+	<meta name="twitter:image" content="https://radar.iodev.org/og-image.webp" />
+
+	{@html `<script type="application/ld+json">${jsonLdSafe(breadcrumbJsonLd)}<` + `/script>`}
+	{@html `<script type="application/ld+json">${jsonLdSafe(datasetJsonLd)}<` + `/script>`}
+</svelte:head>
+
+{#snippet statusCell(
+	status: 'available' | 'supported' | 'unsupported',
+	lastSeenText: string,
+	lastSeenColor: string,
+	city: string,
+	lastSeenTitle: string
+)}
+	{#if status === 'available'}
+		<CheckCircleSolid size="lg" color="green" class="h-5 w-5" aria-label="Available in {city}" />
+	{:else if status === 'supported'}
+		<CloseCircleSolid size="lg" color="red" class="h-5 w-5" aria-label="Unavailable in {city}" />
+	{:else}
+		<QuestionCircleSolid size="lg" color="gray" class="h-5 w-5" aria-label="Not supported in {city}" />
+	{/if}
+	<span class="text-xs {lastSeenColor}" title={lastSeenTitle}>{lastSeenText}</span>
+{/snippet}
+
+<PageHero
+	title="Hetzner Cloud availability"
+	tagline="Hetzner's reported availability for every Cloud server type in every location, refreshed once a minute. Click any type, location or cell for its availability history."
+	breadcrumbs={[
+		{ label: 'Home', href: '/' },
+		{ label: 'Cloud Status' }
+	]}
+>
+	{#snippet meta()}
+		<span>
+			Tracking <strong class="text-gray-700 dark:text-gray-200">{serverTypeCount}</strong> server
+			types ×
+			<strong class="text-gray-700 dark:text-gray-200">{locationCount}</strong> locations
+		</span>
+		<span>·</span>
+		<a
+			class="text-orange-600 underline-offset-2 hover:underline dark:text-orange-400"
+			href="/configurations"
+		>
+			Shopping for raw hardware?
+		</a>
+	{/snippet}
+</PageHero>
+
+<div class="w-full px-4 py-10 sm:px-6 dark:text-gray-100">
 
 	{#if data.error}
 		<Badge color="red" class="w-full justify-center p-4 text-lg">
@@ -663,72 +1003,77 @@
 			{data.error}
 		</Badge>
 	{:else if data.statusData}
-		<div class="mb-8 text-center text-sm text-gray-500 dark:text-gray-400">
+		<div class="mx-auto mb-8 max-w-6xl text-center text-sm text-gray-500 dark:text-gray-400">
 			<span class="cursor-help" title={formatTimestamp(data.statusData.lastUpdated)}>
 				Last Updated: {formatRelativeTime(data.statusData.lastUpdated)}
 			</span>
 		</div>
 
-		<!-- Wrapper for Map and Table -->
-		<div class="mx-4 md:mx-8 lg:mx-auto lg:max-w-7xl">
+		<!-- Frameless: map, filters, grid and history sit straight on the page,
+		     separated by hairlines rather than boxed in a card. -->
+		<div class="mx-auto w-full max-w-[110rem]">
 			<!-- Map Container -->
-			<div
-				class="w-full overflow-hidden rounded-t-lg border bg-white shadow dark:border-gray-700 dark:bg-gray-800"
-			>
+			<div class="w-full overflow-hidden rounded-lg">
 				{#if browser}
-					<div id="map" class="h-96 w-full"></div>
+					<div id="map" class="h-80 w-full"></div>
 				{:else}
-					<div class="flex h-96 w-full items-center justify-center bg-gray-200 dark:bg-gray-700">
+					<div class="flex h-80 w-full items-center justify-center bg-gray-100 dark:bg-gray-800">
 						<p class="text-gray-500 dark:text-gray-400">Map loading...</p>
 					</div>
 				{/if}
 			</div>
 
 			<!-- Filters Section -->
-			<div class="border-x border-b bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-700">
-				<div class="flex flex-wrap items-center gap-4">
-					<div class="flex items-center gap-2">
-						<FilterSolid class="h-5 w-5 text-gray-500 dark:text-gray-400" />
-						<span class="text-sm font-medium text-gray-700 dark:text-gray-300">Filters:</span>
-					</div>
+			<div class="mt-6 border-b border-gray-200 pb-3 dark:border-gray-700">
+				<div class="flex flex-wrap items-center gap-x-4 gap-y-3 xl:flex-nowrap">
+					<FilterSolid class="h-4 w-4 shrink-0 text-gray-400 dark:text-gray-500" />
 
-					<Toggle bind:checked={showAvailableOnly} class="text-sm">Show Available Only</Toggle>
+					<Toggle bind:checked={showAvailableOnly} class="shrink-0 text-sm">Available only</Toggle>
 
-					<Toggle bind:checked={showRecentlyAvailable} class="text-sm">
-						Show Recently Available
+					<Toggle bind:checked={showRecentlyAvailable} class="shrink-0 text-sm">
+						Recently available
 					</Toggle>
 
-					<Select bind:value={architectureFilter} class="py-2 text-sm" size="sm">
-						<option value="all">All Architectures</option>
+					<Select
+						bind:value={architectureFilter}
+						class="w-auto shrink-0 py-1.5 text-sm"
+						size="sm"
+					>
+						<option value="all">All architectures</option>
 						<option value="x86">x86</option>
 						<option value="arm">ARM</option>
 					</Select>
 
-					<Select bind:value={cpuTypeFilter} class="py-2 text-sm" size="sm">
-						<option value="all">All CPU Types</option>
+					<Select bind:value={cpuTypeFilter} class="w-auto shrink-0 py-1.5 text-sm" size="sm">
+						<option value="all">All CPU types</option>
 						<option value="shared">Shared</option>
 						<option value="dedicated">Dedicated</option>
+					</Select>
+
+					<Select bind:value={categoryFilter} class="w-auto shrink-0 py-1.5 text-sm" size="sm">
+						<option value="all">All categories</option>
+						{#each categoryOptions as option (option.value)}
+							<option value={option.value}>{option.name}</option>
+						{/each}
 					</Select>
 
 					<Input
 						bind:value={searchQuery}
 						placeholder="Search server types..."
-						class="py-2 text-sm"
+						class="min-w-36 py-1.5 text-sm"
 						size="sm"
 					/>
 
 					<div class="ml-auto flex gap-2">
-						<Button size="xs" color="light" on:click={expandAll}>Expand All</Button>
-						<Button size="xs" color="light" on:click={collapseAll}>Collapse All</Button>
+						<Button size="xs" color="light" onclick={expandAll}>Expand All</Button>
+						<Button size="xs" color="light" onclick={collapseAll}>Collapse All</Button>
 					</div>
 				</div>
 			</div>
 
 			<!-- Table Container -->
-			<div class="overflow-x-auto">
-				<div class="inline-block min-w-full align-middle">
-					<div class="overflow-hidden rounded-b-lg border-r border-b border-l dark:border-gray-700">
-						<Table class="min-w-full divide-y divide-gray-200 dark:divide-gray-600">
+			<div class="w-full overflow-x-auto">
+				<Table class="w-full min-w-full divide-y divide-gray-200 dark:divide-gray-600">
 							<TableHead
 								class="bg-gray-50 text-xs text-gray-700 uppercase dark:bg-gray-700 dark:text-gray-400"
 							>
@@ -737,16 +1082,31 @@
 									>Server Type</TableHeadCell
 								>
 								{#each data.statusData.locations as location (location.id)}
-									<TableHeadCell class="px-4 pt-4 pb-3 text-center align-middle whitespace-nowrap">
-										<span class="block md:hidden">{location.city}</span>
-										<span class="hidden md:block">{location.city}, {location.country}</span>
-										<span class="text-xs font-normal text-gray-500 dark:text-gray-400"
-											>({location.name})</span
+									<TableHeadCell
+										class="px-1 pt-2 pb-1 text-center align-middle whitespace-nowrap {highlightClass(
+											location.id,
+											undefined
+										)}"
+									>
+										<button
+											type="button"
+											class="w-full cursor-pointer rounded-sm px-3 py-2 uppercase transition-colors hover:bg-gray-200 dark:hover:bg-gray-600 {histLocationId ===
+											location.id
+												? 'text-orange-600 dark:text-orange-400'
+												: ''}"
+											title="Show availability history for {location.city}"
+											onclick={() => setHistScope({ kind: 'location', locationId: location.id })}
 										>
+											<span class="block md:hidden">{location.city}</span>
+											<span class="hidden md:block">{location.city}, {location.country}</span>
+											<span class="text-xs font-normal text-gray-500 dark:text-gray-400"
+												>({location.name})</span
+											>
+										</button>
 									</TableHeadCell>
 								{/each}
 								<TableHeadCell
-									class="bg-gray-100 px-4 pt-4 pb-3 text-center align-middle whitespace-nowrap dark:bg-gray-600"
+									class="bg-gray-100 px-4 pt-4 pb-3 text-center align-middle whitespace-nowrap dark:bg-gray-700"
 								>
 									Available In
 								</TableHeadCell>
@@ -758,7 +1118,7 @@
 										{@const isCollapsed = collapsedGroups.has(groupKey)}
 										<TableBodyRow
 											class="cursor-pointer border-t border-b bg-gray-200 transition-colors hover:bg-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:hover:bg-gray-600"
-											on:click={() => toggleGroup(groupKey)}
+											onclick={() => toggleGroup(groupKey)}
 										>
 											<TableBodyCell
 												colspan={data.statusData.locations.length + 2}
@@ -772,7 +1132,7 @@
 													{/if}
 													{architecture.toUpperCase()} / {cpuType.charAt(0).toUpperCase() +
 														cpuType.slice(1)} CPU
-													<Badge color="dark" class="ml-2">{serverTypes.length}</Badge>
+													<Badge color="gray" class="ml-2">{serverTypes.length}</Badge>
 												</div>
 											</TableBodyCell>
 										</TableBodyRow>
@@ -783,31 +1143,51 @@
 													summaryStats?.serverTypeAvailability.get(serverType.id)?.locations || 0}
 												<TableBodyRow class="bg-white text-sm dark:bg-gray-800">
 													<TableBodyCell
-														class="sticky left-0 z-10 flex items-center bg-white px-4 py-4 font-medium whitespace-nowrap text-gray-900 dark:bg-gray-800 dark:text-white"
+														class="sticky left-0 z-10 flex items-center bg-white px-2 py-2 font-medium whitespace-nowrap text-gray-900 dark:bg-gray-800 dark:text-white {highlightClass(
+															undefined,
+															serverType.id
+														)}"
 													>
-														<div class="flex flex-col">
-															<div class="flex items-center space-x-2">
-																<span class="text-base font-semibold"
-																	>{serverType.name.toUpperCase()}</span
-																>
-																{#if serverType.deprecated}
+														<button
+															type="button"
+															class="flex w-full cursor-pointer flex-col rounded-sm px-2 py-2 text-left transition-colors hover:bg-gray-100 dark:hover:bg-gray-700"
+															title="Show availability history for {serverType.name.toUpperCase()} across all locations"
+															onclick={() =>
+																setHistScope({ kind: 'serverType', serverTypeId: serverType.id })}
+														>
+								<div class="flex items-center space-x-2">
+									<span class="text-base font-semibold"
+										>{serverType.name.toUpperCase()}</span
+									>
+									{#if serverType.deprecated}
 																	<Badge
 																		color="yellow"
 																		class="inline-flex items-center px-1.5 py-0.5 text-xs"
 																		id="deprecated-{serverType.id}"
 																	>
 																		<ExclamationCircleSolid class="mr-1 h-3 w-3" /> Deprecated
-																	</Badge>
-																	<Tooltip triggeredBy="#deprecated-{serverType.id}" class="z-50"
-																		>This server type is deprecated.</Tooltip
-																	>
-																{/if}
-															</div>
-															<span class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+										</Badge>
+										<Tooltip triggeredBy="#deprecated-{serverType.id}" class="z-50"
+											>This server type is deprecated.</Tooltip
+										>
+									{/if}
+
+									{#if serverType.category}
+										<Badge
+											color="purple"
+											class="inline-flex items-center px-1.5 py-0.5 text-xs"
+										>
+											{formatCategory(serverType.category)}
+										</Badge>
+									{/if}
+								</div>
+															<span
+																class="mt-1 text-xs font-normal text-gray-500 dark:text-gray-400"
+															>
 																{serverType.cores} Cores / {serverType.memory} GB RAM / {serverType.disk}
 																GB Disk
 															</span>
-														</div>
+														</button>
 														<Tooltip triggeredBy="#{serverType.name}-tooltip" class="z-50"
 															>{serverType.description}</Tooltip
 														>
@@ -817,66 +1197,61 @@
 														{@const status = getServerStatus(location.id, serverType.id)}
 														{@const lastSeenText = formatLastSeen(location.id, serverType.id)}
 														{@const lastSeenColor = getLastSeenColor(location.id, serverType.id)}
+														{@const clickable = status !== 'unsupported'}
+														{@const lastSeenTitle = getLastSeenAvailable(location.id, serverType.id)
+															? formatTimestamp(getLastSeenAvailable(location.id, serverType.id))
+															: 'Never seen available'}
+														{@const cellId = `cell-${location.id}-${serverType.id}`}
+														{@const cellTip =
+															status === 'available'
+																? `Available in ${location.city}`
+																: status === 'supported'
+																	? `Supported but currently unavailable in ${location.city}`
+																	: `Not supported in ${location.city}`}
 														<TableBodyCell
-															class="px-2 py-4 text-center {status === 'available'
+															class="p-1 text-center {status === 'available'
 																? 'bg-green-50 dark:bg-green-900/20'
 																: status === 'supported'
 																	? 'bg-red-50 dark:bg-red-900/20'
-																	: 'bg-gray-50 dark:bg-gray-900/20'}"
+																	: 'bg-gray-50 dark:bg-gray-900/20'} {highlightClass(location.id, serverType.id)}"
 														>
-															<div class="flex flex-col items-center gap-1">
-																<div>
-																	{#if status === 'available'}
-																		<CheckCircleSolid
-																			size="lg"
-																			color="green"
-																			class="inline-block h-5 w-5"
-																			id="avail-{location.id}-{serverType.id}"
-																		/>
-																		<Tooltip
-																			triggeredBy="#avail-{location.id}-{serverType.id}"
-																			class="z-50">Available in {location.city}</Tooltip
-																		>
-																	{:else if status === 'supported'}
-																		<CloseCircleSolid
-																			size="lg"
-																			color="red"
-																			class="inline-block h-5 w-5"
-																			id="notavail-{location.id}-{serverType.id}"
-																		/>
-																		<Tooltip
-																			triggeredBy="#notavail-{location.id}-{serverType.id}"
-																			class="z-50"
-																			>Supported but currently unavailable in {location.city}</Tooltip
-																		>
-																	{:else}
-																		<QuestionCircleSolid
-																			size="lg"
-																			color="gray"
-																			class="inline-block h-5 w-5"
-																			id="unsupported-{location.id}-{serverType.id}"
-																		/>
-																		<Tooltip
-																			triggeredBy="#unsupported-{location.id}-{serverType.id}"
-																			class="z-50">Not supported in {location.city}</Tooltip
-																		>
-																	{/if}
-																</div>
-																<div
-																	class="text-xs {lastSeenColor}"
-																	title={getLastSeenAvailable(location.id, serverType.id)
-																		? formatTimestamp(
-																				getLastSeenAvailable(location.id, serverType.id)
-																			)
-																		: 'Never seen available'}
+															{#if clickable}
+																<button
+																	type="button"
+																	id={cellId}
+																	class="flex w-full cursor-pointer flex-col items-center gap-1 rounded-sm px-1 py-3 transition-colors hover:bg-black/5 dark:hover:bg-white/10"
+																	onclick={() =>
+																		setHistScope({
+																			kind: 'pair',
+																			serverTypeId: serverType.id,
+																			locationId: location.id
+																		})}
 																>
-																	{lastSeenText}
+																	{@render statusCell(status, lastSeenText, lastSeenColor, location.city, lastSeenTitle)}
+																</button>
+																{#if status === 'available'}
+																	<a
+																		href={consoleCreateUrl(serverType.name, location.name)}
+																		target="_blank"
+																		rel="noopener noreferrer"
+																		class="block pb-2 text-xs whitespace-nowrap text-orange-600 underline-offset-2 hover:underline dark:text-orange-400"
+																		aria-label="Try creating {serverType.name.toUpperCase()} in {location.city} in the Hetzner Console"
+																	>
+																		Try in Console
+																	</a>
+																{/if}
+															{:else}
+																<div id={cellId} class="flex flex-col items-center gap-1 px-1 py-3">
+																	{@render statusCell(status, lastSeenText, lastSeenColor, location.city, lastSeenTitle)}
 																</div>
-															</div>
+															{/if}
+															<Tooltip triggeredBy="#{cellId}" class="z-50">
+																{cellTip}{clickable ? ' · click for history' : ''}
+															</Tooltip>
 														</TableBodyCell>
 													{/each}
 													<TableBodyCell
-														class="bg-gray-100 px-4 py-4 text-center font-medium dark:bg-gray-600"
+														class="bg-gray-100 px-4 py-4 text-center font-medium dark:bg-gray-700"
 													>
 														{availableCount} / {data.statusData.locations.length}
 													</TableBodyCell>
@@ -889,10 +1264,10 @@
 								<!-- Location totals row -->
 								{#if summaryStats}
 									<TableBodyRow
-										class="border-t-2 border-gray-300 bg-gray-100 dark:border-gray-500 dark:bg-gray-600"
+										class="border-t-2 border-gray-300 bg-gray-100 dark:border-gray-500 dark:bg-gray-700"
 									>
 										<TableBodyCell
-											class="sticky left-0 z-10 bg-gray-100 px-4 py-3 text-sm font-bold uppercase dark:bg-gray-600"
+											class="sticky left-0 z-10 bg-gray-100 px-4 py-3 text-sm font-bold uppercase dark:bg-gray-700"
 										>
 											Availability %
 										</TableBodyCell>
@@ -911,9 +1286,70 @@
 								{/if}
 							</TableBody>
 						</Table>
-					</div>
-				</div>
 			</div>
+
+			<!-- Historic view: scope comes from clicking the grid above -->
+			{#if histScope}
+				<div bind:this={histPanelElement} class="bg-white p-4 dark:bg-gray-800">
+					<div class="mb-3 flex flex-wrap items-start justify-between gap-3">
+						<div>
+							<h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+								{histScopeLabel} · availability history
+							</h3>
+							<p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+								{#if histScope.kind === 'location'}
+									One row per server type offered here.
+								{:else if histScope.kind === 'serverType'}
+									One row per location offering this type.
+								{:else}
+									Shaded by how much of each interval it was in stock.
+								{/if}
+							</p>
+						</div>
+						<div class="flex items-center gap-2">
+							<ButtonGroup>
+								{#each ['24h', '7d', '30d'] as const as range (range)}
+									<Button
+										size="xs"
+										color={patternDateRange === range ? 'primary' : 'light'}
+										onclick={() => selectRange(range)}
+									>
+										{range}
+									</Button>
+								{/each}
+							</ButtonGroup>
+							<Button
+								size="xs"
+								color="light"
+								title="Close historic view"
+								onclick={() => (histScope = null)}
+							>
+								<CloseOutline class="h-4 w-4" />
+							</Button>
+						</div>
+					</div>
+
+					<CloudAvailabilityChart
+						startDate={patternRange.start}
+						endDate={patternRange.end}
+						granularity={patternRange.granularity}
+						onNavigate={stepHistWindow}
+						canGoBack={effectiveHistOffset < maxHistOffset}
+						canGoForward={effectiveHistOffset > 0}
+						viewMode={histScope.kind}
+						selectedLocationId={histLocationId}
+						selectedServerTypeId={histServerTypeId}
+						serverTypes={data.statusData.serverTypes}
+						locations={data.statusData.locations}
+						supported={data.statusData.supported}
+						availability={data.statusData.availability}
+					/>
+				</div>
+			{:else}
+				<p class="bg-gray-50/80 px-4 py-3 text-xs text-gray-500 dark:bg-gray-900/40 dark:text-gray-400">
+					Click a server type, a location column, or a single cell to see its availability history.
+				</p>
+			{/if}
 		</div>
 	{:else}
 		<div class="flex items-center justify-center p-10">
@@ -922,147 +1358,12 @@
 		</div>
 	{/if}
 
-	<!-- Availability Patterns Section -->
-	{#if data.statusData && !data.error && enableAvailabilityPatterns}
-		<section class="mt-8 mb-8">
-			<div class="mx-4 md:mx-8 lg:mx-auto lg:max-w-7xl">
-				<Card class="!p-0">
-					<div class="border-b border-gray-200 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-700">
-						<div class="flex flex-wrap items-center justify-between gap-4">
-							<h3 class="text-lg font-semibold text-gray-900 dark:text-white">
-								Availability Patterns
-							</h3>
-							<Button
-								size="sm"
-								color={showAvailabilityPatterns ? 'primary' : 'light'}
-								on:click={() => showAvailabilityPatterns = !showAvailabilityPatterns}
-							>
-								{showAvailabilityPatterns ? 'Hide' : 'Show'} Timeline
-							</Button>
-						</div>
-					</div>
-					
-					{#if showAvailabilityPatterns}
-						<div class="p-4">
-							<!-- Controls -->
-							<div class="mb-4 flex flex-wrap gap-4">
-								<!-- View Mode Toggle -->
-								<div class="flex items-center gap-2">
-									<Label>View by:</Label>
-									<ButtonGroup>
-										<Button
-											size="xs"
-											color={availabilityViewMode === 'location' ? 'primary' : 'light'}
-											on:click={() => {
-												availabilityViewMode = 'location';
-												selectedPatternServerTypeId = undefined;
-											}}
-										>
-											Location
-										</Button>
-										<Button
-											size="xs"
-											color={availabilityViewMode === 'serverType' ? 'primary' : 'light'}
-											on:click={() => {
-												availabilityViewMode = 'serverType';
-												selectedPatternLocationId = undefined;
-											}}
-										>
-											Server Type
-										</Button>
-									</ButtonGroup>
-								</div>
-								
-								<!-- Location/Server Type Selector -->
-								{#if availabilityViewMode === 'location'}
-									<Select
-										bind:value={selectedPatternLocationId}
-										size="sm"
-										class="w-64"
-										placeholder="Select a location"
-									>
-										<option value={undefined} disabled>Select a location</option>
-										{#each locationOptions as location}
-											<option value={location.value}>{location.name}</option>
-										{/each}
-									</Select>
-								{:else}
-									<Select
-										bind:value={selectedPatternServerTypeId}
-										size="sm"
-										class="w-64"
-										placeholder="Select a server type"
-									>
-										<option value={undefined} disabled>Select a server type</option>
-										{#each serverTypeOptions as serverType}
-											<option value={serverType.value}>{serverType.name}</option>
-										{/each}
-									</Select>
-								{/if}
-								
-								<!-- Date Range Selector -->
-								<div class="flex items-center gap-2">
-									<Label>Time range:</Label>
-									<ButtonGroup>
-										<Button
-											size="xs"
-											color={patternDateRange === '24h' ? 'primary' : 'light'}
-											on:click={() => patternDateRange = '24h'}
-										>
-											24 Hours
-										</Button>
-										<Button
-											size="xs"
-											color={patternDateRange === '7d' ? 'primary' : 'light'}
-											on:click={() => patternDateRange = '7d'}
-										>
-											7 Days
-										</Button>
-										<Button
-											size="xs"
-											color={patternDateRange === '30d' ? 'primary' : 'light'}
-											on:click={() => patternDateRange = '30d'}
-										>
-											30 Days
-										</Button>
-									</ButtonGroup>
-								</div>
-							</div>
-							
-							<!-- Chart -->
-							{#if (availabilityViewMode === 'location' && selectedPatternLocationId) || (availabilityViewMode === 'serverType' && selectedPatternServerTypeId)}
-								<CloudAvailabilityChart
-									startDate={patternDateRanges().start}
-									endDate={patternDateRanges().end}
-									granularity={patternDateRanges().granularity}
-									viewMode={availabilityViewMode}
-									selectedLocationId={selectedPatternLocationId}
-									selectedServerTypeId={selectedPatternServerTypeId}
-									serverTypes={data.statusData.serverTypes}
-									locations={data.statusData.locations}
-								/>
-							{:else}
-								<div class="flex h-64 items-center justify-center text-gray-500 dark:text-gray-400">
-									<p>
-										{#if availabilityViewMode === 'location'}
-											Select a location to view availability patterns
-										{:else}
-											Select a server type to view availability patterns
-										{/if}
-									</p>
-								</div>
-							{/if}
-						</div>
-					{/if}
-				</Card>
-			</div>
-		</section>
-	{/if}
+	<PageInsights insights={data.insights ?? []} note={SUPPORTED_VS_AVAILABLE_NOTE} />
 
 	<section class="mt-12 mb-8">
-		<div class="mx-4 md:mx-8 lg:mx-auto lg:max-w-7xl">
+		<div class="mx-auto max-w-4xl">
 			<div
-				class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm dark:border-gray-700 dark:bg-gray-800"
+				class="rounded-lg border border-gray-200 bg-white p-6 shadow-xs dark:border-gray-700 dark:bg-gray-800"
 			>
 				<div class="text-center">
 					<h3 class="mb-3 text-xl font-semibold text-gray-900 dark:text-white">
@@ -1075,7 +1376,7 @@
 					</p>
 					<div class="flex flex-col items-center justify-center gap-3 sm:flex-row">
 						{#if data.user}
-							<Button on:click={openCreateAlertModal} color="primary" class="px-6 py-2 font-medium">
+							<Button onclick={openCreateAlertModal} color="primary" class="px-6 py-2 font-medium">
 								<BellRingSolid class="mr-2 h-4 w-4" />
 								Create Availability Alert
 							</Button>

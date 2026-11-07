@@ -2,12 +2,15 @@
 	import { enhance } from '$app/forms';
 	import { invalidate } from '$app/navigation';
 	import { MAX_ALERTS, MAX_NAME_LENGTH, type PriceAlert } from '$lib/api/backend/alerts';
+	import { createDefaultFilter } from '$lib/filter';
 	import { filter } from '$lib/stores/filter';
 	import { session } from '$lib/stores/session';
 	import { addToast } from '$lib/stores/toast';
-	import { settingsStore } from '$lib/stores/settings';
+	import { settingsStore, currencySymbol, currentCurrency } from '$lib/stores/settings';
+	import { convertPrice } from '$lib/currency';
+	import { HETZNER_IPV4_COST_CENTS } from '$lib/constants';
 	import { A, Alert, Button, Input, Label, Modal, Spinner, Checkbox } from 'flowbite-svelte';
-	import { faEnvelope } from '@fortawesome/free-solid-svg-icons';
+	import { faEnvelope, faLink } from '@fortawesome/free-solid-svg-icons';
 	import { faDiscord } from '@fortawesome/free-brands-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { createEventDispatcher } from 'svelte';
@@ -15,15 +18,17 @@
 	let {
 		alert = $bindable(null),
 		open = $bindable(false),
-		user = { notification_preferences: { email: true, discord: false } }
+		user = { notification_preferences: { email: true, discord: false, webhook: false } }
 	}: {
 		alert: PriceAlert | null;
 		open: boolean;
 		user?: {
 			discord_webhook_url?: string | null;
+			webhook_url?: string | null;
 			notification_preferences: {
 				email: boolean;
 				discord: boolean;
+				webhook: boolean;
 			};
 		};
 	} = $props();
@@ -41,48 +46,70 @@
 	// Notification method selection for this specific alert
 	let emailSelected = $state(true);
 	let discordSelected = $state(false);
+	let webhookSelected = $state(false);
+
+	const discordAvailable = $derived(
+		user.notification_preferences.discord && !!user.discord_webhook_url
+	);
+	const webhookAvailable = $derived(
+		user.notification_preferences.webhook && !!user.webhook_url
+	);
 
 	// Update notification selections when alert changes
 	$effect(() => {
 		if (alert) {
 			// Editing existing alert - use its notification settings, with fallbacks for migration case
 			emailSelected = alert.email_notifications ?? true; // Default to true if null/undefined
-			discordSelected =
-				alert.discord_notifications ??
-				(user.notification_preferences.discord && !!user.discord_webhook_url);
+			discordSelected = (alert.discord_notifications ?? discordAvailable) && discordAvailable;
+			webhookSelected = (alert.webhook_notifications ?? webhookAvailable) && webhookAvailable;
 		} else {
 			// Creating new alert - use defaults based on user config
 			emailSelected = true; // Email always defaults to true
-			discordSelected = user.notification_preferences.discord && !!user.discord_webhook_url;
+			discordSelected = discordAvailable;
+			webhookSelected = webhookAvailable;
 		}
 	});
 
-	// Available notification methods based on user configuration
-	const availableNotificationMethods = $derived(
-		[
-			{
-				key: 'email',
-				label: 'Email',
-				icon: faEnvelope,
-				enabled: true, // Email is always available
-				description: 'Receive notifications via email',
-				checked: emailSelected
-			},
-			{
-				key: 'discord',
-				label: 'Discord',
-				icon: faDiscord,
-				enabled: user.notification_preferences.discord && !!user.discord_webhook_url,
-				description: 'Receive rich notifications in Discord',
-				checked: discordSelected
-			}
-		].filter((method) => method.enabled)
-	);
+	// All notification methods; unavailable ones are shown disabled with a
+	// pointer to Settings so users discover them
+	const notificationMethods = $derived([
+		{
+			key: 'email',
+			label: 'Email',
+			icon: faEnvelope,
+			enabled: true, // Email is always available
+			description: 'Receive notifications via email'
+		},
+		{
+			key: 'discord',
+			label: 'Discord',
+			icon: faDiscord,
+			enabled: discordAvailable,
+			description: 'Receive rich notifications in Discord'
+		},
+		{
+			key: 'webhook',
+			label: 'Webhook',
+			icon: faLink,
+			enabled: webhookAvailable,
+			description: 'Send a JSON payload to your endpoint'
+		}
+	]);
 
 	// Validation: at least one method must be selected
-	const hasValidNotificationSelection = $derived(emailSelected || discordSelected);
+	const hasValidNotificationSelection = $derived(
+		emailSelected || discordSelected || webhookSelected
+	);
 
 	const action = $derived(alert ? '/alerts?/edit' : '/alerts?/add');
+	const serializedFilter = $derived.by(() => {
+		if (alert && typeof alert.filter === 'string') {
+			return alert.filter;
+		}
+
+		const activeFilter = $filter ?? createDefaultFilter();
+		return JSON.stringify(activeFilter);
+	});
 </script>
 
 <Modal bind:open size="md" autoclose={false} outsideclose class="mx-auto w-full max-w-md">
@@ -143,7 +170,7 @@
 
 			{#if !alert}
 				<p class="text-sm text-gray-600 dark:text-gray-300">
-					Get notified when the price of this configuration (including the standard €1.70 net IPv4
+					Get notified when the price of this configuration (including the standard {$currencySymbol}{convertPrice(HETZNER_IPV4_COST_CENTS / 100, 'EUR', $currentCurrency).toFixed(2)} net IPv4
 					cost) drops below your desired monthly price.
 				</p>
 				<p class="text-sm text-gray-600 dark:text-gray-300">
@@ -161,12 +188,14 @@
 			{/if}
 
 			<input type="hidden" name="alertId" value={alert?.id} />
-			<input type="hidden" name="filter" value={JSON.stringify(alert ? alert.filter : $filter)} />
+			<input type="hidden" name="filter" value={serializedFilter} />
+			<input type="hidden" name="currency" value={$currentCurrency} />
 			{#if !alert}
 				<input type="hidden" name="vatRate" value={$settingsStore.currentVatRate ?? 0} />
 			{/if}
 			<input type="hidden" name="emailNotifications" value={emailSelected ? 'true' : 'false'} />
 			<input type="hidden" name="discordNotifications" value={discordSelected ? 'true' : 'false'} />
+			<input type="hidden" name="webhookNotifications" value={webhookSelected ? 'true' : 'false'} />
 
 			<Label class="flex flex-col space-y-1">
 				<span class="text-sm font-medium text-gray-700 dark:text-gray-300">Name</span>
@@ -177,14 +206,14 @@
 					maxlength={MAX_NAME_LENGTH}
 					required
 					value={alert?.name}
-					class="rounded-md border px-3 py-2 focus:ring-1 focus:ring-orange-500 focus:outline-none dark:border-gray-600 dark:bg-gray-700 dark:text-white"
+					class="rounded-md border px-3 py-2 focus:ring-1 focus:ring-orange-500 focus:outline-hidden dark:border-gray-600 dark:bg-gray-700 dark:text-white"
 				/>
 			</Label>
 
 			<!-- Price Input -->
 			<Label class="flex flex-col space-y-1">
 				<span class="text-sm font-medium text-gray-700 dark:text-gray-300"
-					>Desired Monthly Price (EUR)</span
+					>Desired Monthly Price ({$currentCurrency})</span
 				>
 				<Input
 					type="tel"
@@ -193,78 +222,80 @@
 					required
 					min="20"
 					max="1000"
-					value={alert?.price}
-					class="rounded-md border px-3 py-2 focus:ring-1 focus:ring-orange-500 focus:outline-none dark:border-gray-600 dark:bg-gray-700 dark:text-white"
+					value={alert?.price ? convertPrice(alert.price, 'EUR', $currentCurrency).toFixed(2) : ''}
+					class="rounded-md border px-3 py-2 focus:ring-1 focus:ring-orange-500 focus:outline-hidden dark:border-gray-600 dark:bg-gray-700 dark:text-white"
 				/>
 			</Label>
 
 			<!-- Notification Method Selection -->
-			{#if availableNotificationMethods.length > 0}
-				<div class="space-y-3">
-					<Label class="text-sm font-medium text-gray-700 dark:text-gray-300">
-						Notification Methods
-					</Label>
-					<p class="text-xs text-gray-500 dark:text-gray-400">
-						Your active notification methods (configured in <A href="/settings" class="underline"
-							>Settings</A
-						>)
-					</p>
-					<div class="space-y-2">
-						{#each availableNotificationMethods as method (method.key)}
-							<Label
-								class="flex items-center space-x-3 rounded-lg border border-gray-200 p-3 dark:border-gray-600"
-							>
-								{#if method.key === 'email'}
-									<Checkbox
-										bind:checked={emailSelected}
-										class="text-orange-500 focus:ring-orange-500"
-									/>
-								{:else}
-									<Checkbox
-										bind:checked={discordSelected}
-										class="text-indigo-500 focus:ring-indigo-500"
-									/>
-								{/if}
-								<div class="flex flex-1 items-center space-x-2">
-									<FontAwesomeIcon
-										icon={method.icon}
-										class="h-4 w-4 {method.key === 'discord'
-											? 'text-indigo-500'
+			<div class="space-y-3">
+				<Label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+					Notification Methods
+				</Label>
+				<p class="text-xs text-gray-500 dark:text-gray-400">
+					Notification methods are configured in <A href="/settings" class="underline">Settings</A>
+				</p>
+				<div class="space-y-2">
+					{#each notificationMethods as method (method.key)}
+						<Label
+							class="flex items-center space-x-3 rounded-lg border border-gray-200 p-3 dark:border-gray-600 {!method.enabled
+								? 'opacity-60'
+								: ''}"
+						>
+							{#if method.key === 'email'}
+								<Checkbox
+									bind:checked={emailSelected}
+									class="text-orange-500 focus:ring-orange-500"
+								/>
+							{:else if method.key === 'discord'}
+								<Checkbox
+									bind:checked={discordSelected}
+									disabled={!method.enabled}
+									class="text-indigo-500 focus:ring-indigo-500"
+								/>
+							{:else}
+								<Checkbox
+									bind:checked={webhookSelected}
+									disabled={!method.enabled}
+									class="text-teal-500 focus:ring-teal-500"
+								/>
+							{/if}
+							<div class="flex flex-1 items-center space-x-2">
+								<FontAwesomeIcon
+									icon={method.icon}
+									class="h-4 w-4 {method.key === 'discord'
+										? 'text-indigo-500'
+										: method.key === 'webhook'
+											? 'text-teal-500'
 											: 'text-gray-600 dark:text-gray-300'}"
-									/>
-									<div>
-										<div class="text-sm font-medium text-gray-900 dark:text-white">
-											{method.label}
-										</div>
-										<div class="text-xs text-gray-500 dark:text-gray-400">
+								/>
+								<div>
+									<div class="text-sm font-medium text-gray-900 dark:text-white">
+										{method.label}
+									</div>
+									<div class="text-xs text-gray-500 dark:text-gray-400">
+										{#if method.enabled}
 											{method.description}
-										</div>
+										{:else}
+											Set up in <A href="/settings" class="underline">Settings</A> first
+										{/if}
 									</div>
 								</div>
-							</Label>
-						{/each}
-					</div>
+							</div>
+						</Label>
+					{/each}
+				</div>
 
-					{#if !hasValidNotificationSelection}
-						<div
-							class="rounded-lg border border-red-200 bg-red-50 p-3 dark:border-red-700 dark:bg-red-900/20"
-						>
-							<p class="text-sm text-red-900 dark:text-red-100">
-								Please select at least one notification method.
-							</p>
-						</div>
-					{/if}
-				</div>
-			{:else}
-				<div
-					class="rounded-lg border border-yellow-200 bg-yellow-50 p-3 dark:border-yellow-700 dark:bg-yellow-900/20"
-				>
-					<p class="text-sm text-yellow-900 dark:text-yellow-100">
-						No notification methods are configured. Please configure at least one notification
-						method in <A href="/settings" class="underline">Settings</A>.
-					</p>
-				</div>
-			{/if}
+				{#if !hasValidNotificationSelection}
+					<div
+						class="rounded-lg border border-red-200 bg-red-50 p-3 dark:border-red-700 dark:bg-red-900/20"
+					>
+						<p class="text-sm text-red-900 dark:text-red-100">
+							Please select at least one notification method.
+						</p>
+					</div>
+				{/if}
+			</div>
 
 			<!-- Error -->
 			{#if error}

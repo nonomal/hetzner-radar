@@ -20,6 +20,8 @@
 	import { FontAwesomeIcon as Fa } from '@fortawesome/svelte-fontawesome';
 	import { faShoppingCart } from '@fortawesome/free-solid-svg-icons';
 	import { addToast } from '$lib/stores/toast';
+	import { currencySymbol, currentCurrency } from '$lib/stores/settings';
+	import { convertPrice } from '$lib/currency';
 
 	dayjs.extend(relativeTime);
 	dayjs.extend(utc);
@@ -43,12 +45,12 @@
 	// Props using Svelte 5 runes
 	interface _$Props {
 		alertId?: string | null;
-		hidden?: boolean;
+		open?: boolean;
 		vatRate?: number;
 	}
 
 	// Define props using $props with default values
-	let { alertId = null, hidden = $bindable(true), vatRate = 0 } = $props();
+	let { alertId = null, open = $bindable(false), vatRate = 0 } = $props();
 
 	let transitionParamsRight = {
 		x: 320,
@@ -67,13 +69,13 @@
 		const viewParam = $page.url.searchParams.get('view');
 		if (viewParam) {
 			alertId = viewParam;
-			hidden = false;
+			open = true;
 		}
 	});
 
-	// Make sure the drawer properly closes when hidden is set to true
+	// Reset state and clean up the URL whenever the drawer closes.
 	$effect(() => {
-		if (hidden) {
+		if (!open) {
 			// Reset state when drawer is closed
 			alertId = null;
 			auctions = [];
@@ -84,7 +86,8 @@
 			const url = new URL(window.location.href);
 			if (url.searchParams.has('view')) {
 				url.searchParams.delete('view');
-				goto(url.toString(), { replaceState: true, keepFocus: true });
+				 
+				goto(url.pathname + url.search, { replaceState: true, keepFocus: true });
 			}
 		}
 	});
@@ -122,10 +125,11 @@
 					// Update URL to remove the view parameter
 					const url = new URL(window.location.href);
 					url.searchParams.delete('view');
-					goto(url.toString(), { replaceState: true, keepFocus: true });
+					 
+					goto(url.pathname, { replaceState: true, keepFocus: true });
 
 					// Close the drawer by dispatching an event
-					hidden = true;
+					open = false;
 
 					return;
 				}
@@ -150,49 +154,41 @@
 			// Update URL to remove the view parameter
 			const url = new URL(window.location.href);
 			url.searchParams.delete('view');
-			goto(url.toString(), { replaceState: true, keepFocus: true });
+			 
+			goto(url.pathname, { replaceState: true, keepFocus: true });
 
 			// Close the drawer
-			hidden = true;
+			open = false;
 		} finally {
 			loading = false;
 		}
 	}
 
 	function closeDrawer() {
-		hidden = true;
+		open = false;
 
 		// Update URL to remove the view parameter
 		const url = new URL(window.location.href);
 		url.searchParams.delete('view');
-		goto(url.toString(), { replaceState: true, keepFocus: true });
+		 
+		goto(url.pathname, { replaceState: true, keepFocus: true });
 	}
 
-	// Calculate price with VAT
+	// Calculate price with VAT and currency conversion
 	let displayPrice = $derived((auction: AuctionMatch) => {
-		return ((auction.price + HETZNER_IPV4_COST_CENTS / 100) * (1 + vatRate / 100)).toFixed(2);
+		const priceWithVat = (auction.price + HETZNER_IPV4_COST_CENTS / 100) * (1 + vatRate / 100);
+		return convertPrice(priceWithVat, 'EUR', $currentCurrency).toFixed(2);
 	});
 </script>
 
 <Drawer
-	bind:hidden
-	backdrop={true}
-	bgOpacity="bg-black/25"
+	bind:open
 	placement="right"
-	transitionType="fly"
 	transitionParams={transitionParamsRight}
 	id="alert-auctions-drawer"
-	width="w-96"
-	class="border-l border-gray-200 dark:border-gray-700"
-	activateClickOutside={true}
-	on:hidden={() => {
-		// Ensure URL is updated when drawer is closed by any means
-		const url = new URL(window.location.href);
-		if (url.searchParams.has('view')) {
-			url.searchParams.delete('view');
-			goto(url.toString(), { replaceState: true, keepFocus: true });
-		}
-	}}
+	class="w-96 border-l border-gray-200 dark:border-gray-700"
+	outsideclose={true}
+	dismissable={false}
 >
 	<div class="mb-2 flex items-center">
 		<h5 class="inline-flex items-center text-base font-semibold text-gray-500 dark:text-gray-400">
@@ -201,7 +197,7 @@
 		<CloseButton onclick={closeDrawer} class="ms-auto" />
 	</div>
 
-	{#if alertId && !hidden}
+	{#if alertId && open}
 		<div class="mb-6">
 			<div class="mb-1 flex items-center justify-between">
 				<h5 class="text-lg font-semibold tracking-tight text-gray-900 dark:text-white">
@@ -246,25 +242,22 @@
 								</div>
 							</TableBodyCell>
 							<TableBodyCell class="px-2 py-4 text-right">
-								<div class="font-medium">{displayPrice(auction)} €</div>
+								<div class="font-medium">{displayPrice(auction)} {$currencySymbol}</div>
 								<div class="text-xs text-gray-500">
 									{auction.datacenter}, {auction.location}
 								</div>
 							</TableBodyCell>
 							<TableBodyCell class="px-2 py-4 text-right">
-								<form
-									action="https://robot.hetzner.com/order/marketConfirm"
-									method="POST"
+								<Button
+									href={`https://www.hetzner.com/sb/?utm_source=server-radar&utm_medium=referral&utm_campaign=alert#search=${auction.auction_id}`}
 									target="_blank"
+									rel="noopener noreferrer"
+									size="md"
+									aria-label="View on Hetzner"
+									class="px-4"
 								>
-									<input type="hidden" name="id" value={auction.auction_id} />
-									<input type="hidden" name="server_id" value={auction.auction_id} />
-									<input type="hidden" name="culture" value="en_GB" />
-									<input type="hidden" name="ip[1266]" value="1" />
-									<Button type="submit" size="md" aria-label="View on Hetzner" class="px-4">
-										<Fa icon={faShoppingCart} />
-									</Button>
-								</form>
+									<Fa icon={faShoppingCart} />
+								</Button>
 							</TableBodyCell>
 						</TableBodyRow>
 					{/each}

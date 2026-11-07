@@ -9,6 +9,7 @@
 		subtitle?: string;
 		valueClass?: string;
 		size?: 'sm' | 'md' | 'lg';
+		loading?: boolean;
 		'data-testid'?: string;
 	}
 
@@ -19,6 +20,7 @@
 		subtitle = '',
 		valueClass = 'text-gray-900 dark:text-white',
 		size = 'md',
+		loading = false,
 		'data-testid': testId
 	} = $props();
 
@@ -29,7 +31,7 @@
 </script>
 
 <div
-	class="rounded-lg border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800 {size ===
+	class="rounded-lg border border-gray-200 bg-white shadow-xs dark:border-gray-700 dark:bg-gray-800 {size ===
 	'sm'
 		? 'p-2'
 		: size === 'lg'
@@ -39,10 +41,17 @@
 >
 	<div class="flex items-center {size === 'sm' ? 'mb-1' : 'mb-2'}">
 		{#if icon}
-			<FontAwesomeIcon
-				{icon}
-				class="{size === 'sm' ? 'h-4 w-4' : 'h-5 w-5'} icon mr-2 text-orange-500"
-			/>
+			<!--
+				Keyed: FontAwesomeIcon renders its SVG once and does not swap it when
+				the icon prop changes, so a tile whose icon depends on the data (an
+				up/down trend arrow) stayed stuck on whatever it mounted with.
+			-->
+			{#key icon}
+				<FontAwesomeIcon
+					{icon}
+					class="{size === 'sm' ? 'h-4 w-4' : 'h-5 w-5'} icon mr-2 text-orange-500"
+				/>
+			{/key}
 		{/if}
 		<h3
 			class="{size === 'sm' ? 'text-xs' : 'text-sm'} font-semibold text-gray-700 dark:text-gray-300"
@@ -50,7 +59,7 @@
 			{title}
 		</h3>
 	</div>
-	{#if value !== null}
+	{#if value !== null && !loading}
 		<p
 			class="{size === 'sm'
 				? 'text-lg'

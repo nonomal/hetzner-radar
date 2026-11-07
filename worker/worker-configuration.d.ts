@@ -6,12 +6,13 @@ declare namespace Cloudflare {
 		FETCH_INTERVAL_MS: '60000';
 		MAIN_APP_URL: 'https://radar.iodev.org';
 		AUCTION_IMPORT_INTERVAL_MS: '300000';
-		HETZNER_AUCTION_API_URL: 'https://www.hetzner.com/_resources/app/data/app/live_data_sb_EUR.json';
+		HETZNER_AUCTION_API_URL: 'https://www.hetzner.com/_resources/app/data/app/live_data_sb.json';
 		HETZNER_API_TOKEN: string;
 		CLOUD_STATUS_DO: DurableObjectNamespace<import('./src/index').CloudAvailabilityDO>;
 		AUCTION_IMPORT_DO: DurableObjectNamespace<import('./src/index').AuctionImportDO>;
 		DB: D1Database;
 		ANALYTICS_ENGINE: AnalyticsEngineDataset;
+		EMAIL: SendEmail;
 	}
 }
 interface Env extends Cloudflare.Env {}
@@ -91,7 +92,7 @@ declare abstract class WorkerGlobalScope extends EventTarget<WorkerGlobalScopeEv
 }
 /* [MDN Reference](https://developer.mozilla.org/docs/Web/API/console) */
 interface Console {
-	'assert'(condition?: boolean, ...data: any[]): void;
+	assert(condition?: boolean, ...data: any[]): void;
 	/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/console/clear_static) */
 	clear(): void;
 	/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/console/count_static) */

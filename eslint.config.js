@@ -17,6 +17,38 @@ export default [
         ...globals.browser,
         ...globals.node,
       },
+      parserOptions: {
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+  },
+  {
+    files: ["worker/**/*.ts", "workers/**/*.ts", "src/lib/api/backend/**/*.ts"],
+    languageOptions: {
+      globals: {
+        // Cloudflare Workers globals
+        DB: "readonly",
+        D1Database: "readonly",
+        D1PreparedStatement: "readonly",
+        DurableObjectState: "readonly",
+        DurableObjectStorage: "readonly",
+        DurableObjectNamespace: "readonly",
+        AnalyticsEngineDataset: "readonly",
+        AvailabilityChange: "readonly",
+        NodeJS: "readonly",
+      },
+    },
+  },
+  {
+    files: ["src/**/*.ts", "src/**/*.svelte"],
+    languageOptions: {
+      globals: {
+        // Globals declared in src/app.d.ts
+        App: "readonly",
+        PlatformEnv: "readonly",
+        SnapshotNamespace: "readonly",
+        RadarWorkerService: "readonly",
+      },
     },
   },
   {
@@ -26,12 +58,9 @@ export default [
         parser: ts.parser,
       },
     },
-  },
-  {
-    files: ["**/__tests__/**/*", "**/*.test.*", "**/*.spec.*"],
     rules: {
-      "@typescript-eslint/no-explicit-any": "off",
-      "@typescript-eslint/no-unused-vars": "off",
+      // Disable this rule since the project doesn't use a base path
+      "svelte/no-navigation-without-resolve": "off",
     },
   },
   {
@@ -55,13 +84,25 @@ export default [
     },
   },
   {
+    // Test overrides must come AFTER the general rules block so they win.
+    files: ["**/__tests__/**/*", "**/*.test.*", "**/*.spec.*"],
+    rules: {
+      "@typescript-eslint/no-explicit-any": "off",
+      "@typescript-eslint/no-unused-vars": "off",
+    },
+  },
+  {
     ignores: [
       "build/",
       ".svelte-kit/",
       "dist/",
       ".wrangler/",
-      "worker/coverage/",
+      "**/.wrangler/",
+      "worker/",
       "fix-*.cjs",
+      "playwright-report/",
+      "test-results/",
+      ".claude/",
     ],
   },
 ];

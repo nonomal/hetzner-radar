@@ -2,6 +2,7 @@
  * Statistics
  */
 
+import { CITY_PREFIXES } from "@server-radar/filter-spec/constants";
 import { getData } from "$lib/api/frontend/dbapi";
 import { generateFilterQuery } from "$lib/api/frontend/filter";
 import type { ServerFilter } from "$lib/filter";
@@ -18,11 +19,52 @@ export async function getDatacenters(
   filter: ServerFilter,
 ): Promise<NameValuePair[]> {
   const datacenter_filter_query = generateFilterQuery(filter, true, false);
-  const datacenters_query =
-    SQL`select distinct datacenter as name, datacenter as value from server where`
-      .append(datacenter_filter_query)
-      .append(SQL` order by datacenter`);
-  return getData<NameValuePair>(conn, datacenters_query);
+
+  // Query specific datacenters based on current filter
+  const datacenters_query = SQL`
+    SELECT DISTINCT datacenter as name, datacenter as value
+    FROM server WHERE`
+    .append(datacenter_filter_query)
+    .append(SQL` ORDER BY datacenter`);
+
+  // Query city prefixes from ALL historical data (ignoring recentlySeen filter)
+  // This ensures users can filter by city even if no servers are currently available
+  // Built from CITY_PREFIXES so adding a city does not mean editing SQL in three
+  // places. The values are compile-time constants from the shared spec, never
+  // user input.
+  const prefixCases = CITY_PREFIXES.map(
+    (p) => `WHEN datacenter LIKE '${p}%' THEN '${p}'`,
+  ).join("\n        ");
+  const prefixMatches = CITY_PREFIXES.map(
+    (p) => `datacenter LIKE '${p}%'`,
+  ).join(" OR ");
+  const prefixes_query = SQL`
+    SELECT DISTINCT
+      CASE
+        `
+    .append(prefixCases)
+    .append(
+      `
+      END as name
+    FROM server
+    WHERE `,
+    )
+    .append(prefixMatches);
+
+  const [specificDatacenters, prefixes] = await Promise.all([
+    getData<NameValuePair>(conn, datacenters_query),
+    getData<{ name: string }>(conn, prefixes_query),
+  ]);
+
+  // Convert prefixes to NameValuePair format
+  const cityPrefixes: NameValuePair[] = prefixes
+    .filter((p) => p.name !== null)
+    .map((p) => ({ name: p.name, value: p.name }));
+
+  // Combine and sort
+  return [...cityPrefixes, ...specificDatacenters].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
 }
 
 export async function getCPUModels(
@@ -41,6 +83,42 @@ export type TemporalStat = {
   x: number;
   y: number;
 };
+
+/**
+ * The days the crawler has observations for, as epoch seconds at UTC midnight.
+ *
+ * Every other stats query groups by day and therefore silently omits days it
+ * has no rows for. This is the reference set that tells apart "no listing
+ * matched" from "we were not looking" — see `buildDayGrid` in `$lib/chartSeries`.
+ */
+export async function getObservedDays(
+  conn: AsyncDuckDBConnection,
+): Promise<number[]> {
+  const query = SQL`
+		select distinct
+			EXTRACT(epoch FROM date_trunc('d', seen))::int as day
+		from
+			server
+		order by
+			day
+	`;
+  const result = await getData<{ day: number }>(conn, query);
+  return result.map((row) => row.day);
+}
+
+/*
+ * Per-unit price metrics exclude fixed-price (configurable) listings.
+ *
+ * Those listings carry the configurator's *menu* of drive options rather than
+ * one machine's drives — e.g. nvme_drives [512, 960, 1000, 1920, 2000, 3840,
+ * 7680, 15360] summing to 33 TB, the identical array appearing under several
+ * different CPUs. Dividing the price by that fictional capacity produces a
+ * minimum nobody can buy, and a minimum is exactly what these queries take:
+ * one such row sets the value for the whole day. `getSoldAuctionPriceStats`
+ * already filters them out for the same reason.
+ */
+const AUCTION_ONLY = "fixed_price = FALSE";
+
 export async function getRamPriceStats(
   conn: AsyncDuckDBConnection,
   withECC?: boolean,
@@ -54,15 +132,13 @@ export async function getRamPriceStats(
 				EXTRACT(epoch FROM date_trunc('d', seen))::int as x,
 				price / ram_size as price_per_gb
 			from
-				server`;
-  if (withECC !== undefined || country) {
-    query.append(SQL` where 1 = 1`);
-    if (withECC !== undefined) {
-      query.append(SQL` and is_ecc = ${withECC}`);
-    }
-    if (country) {
-      query.append(SQL` and country = ${country}`);
-    }
+				server
+			where `.append(AUCTION_ONLY);
+  if (withECC !== undefined) {
+    query.append(SQL` and is_ecc = ${withECC}`);
+  }
+  if (country) {
+    query.append(SQL` and location = ${country}`);
   }
   query.append(SQL`
 		) group by
@@ -89,6 +165,7 @@ export async function getDiskPriceStats(
 					server
 				where
 					${diskType}_size > 0
+					and ${AUCTION_ONLY}
 			)
 			group by
 				x
@@ -97,7 +174,32 @@ export async function getDiskPriceStats(
 		`,
     values: [],
   };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return getData<TemporalStat>(conn, query as any);
+}
+
+/**
+ * Daily minimum listing price across the whole auction.
+ *
+ * The "cheapest server" headline used to be `min(cheapest AMD, cheapest
+ * Intel)`, which silently drops anything `cpu_vendor` failed to classify —
+ * the column also holds `Intel®` and `2x` for a small tail of listings.
+ */
+export async function getMinPriceStats(
+  conn: AsyncDuckDBConnection,
+): Promise<TemporalStat[]> {
+  const query = SQL`
+		select
+			EXTRACT(epoch FROM date_trunc('d', seen))::int as x,
+			min(price) as y
+		from
+			server
+		group by
+			x
+		order by
+			x
+	`;
+  return getData<TemporalStat>(conn, query);
 }
 
 export async function getGPUPriceStats(
@@ -203,6 +305,46 @@ export async function getVolumeByDatacenterStats(
 			x
 	`;
   return getData<TemporalStat>(conn, query);
+}
+
+/**
+ * Daily listing volume for every datacenter in a country, in one round trip.
+ *
+ * The per-datacenter variant above needs a `getDatacenterList` call plus one
+ * query per datacenter — 27 queries for Germany, each paying the full worker
+ * round trip and Arrow decode. This groups by datacenter instead.
+ */
+export async function getVolumeByCountryDatacenters(
+  conn: AsyncDuckDBConnection,
+  country: string,
+): Promise<{ [datacenter: string]: TemporalStat[] }> {
+  const query = SQL`
+		select
+			datacenter,
+			EXTRACT(epoch FROM date_trunc('d', seen))::int as x,
+			count(distinct id)::int as y
+		from
+			server
+		where
+			location = ${country}
+			and datacenter is not null
+			and datacenter != ''
+		group by
+			datacenter, x
+		order by
+			datacenter, x
+	`;
+
+  const rows = await getData<{ datacenter: string } & TemporalStat>(
+    conn,
+    query,
+  );
+
+  const result: { [datacenter: string]: TemporalStat[] } = {};
+  for (const { datacenter, x, y } of rows) {
+    (result[datacenter] ??= []).push({ x, y });
+  }
+  return result;
 }
 
 export async function getVolumeByDatacenterByCountryStats(
@@ -329,50 +471,29 @@ export async function getPriceIndexStats(
 						with_gpu, with_inic, with_hwr, with_rps,
 						date_trunc('d', seen)
 		),
-		-- Calculate a baseline reference price for each configuration
-		config_baseline AS (
+		-- Per-day rolling 90-day median baseline for each configuration
+		config_with_baseline AS (
 				SELECT
-						cpu, ram_size, is_ecc, hdd_arr,
-						nvme_size, nvme_drives,
-						sata_size, sata_drives,
-						hdd_size, hdd_drives,
-						with_gpu, with_inic, with_hwr, with_rps,
-						-- Use median price over the last 90 days as the baseline
-						percentile_cont(0.5) WITHIN GROUP (ORDER BY daily_min_price) AS baseline_price
+						date,
+						daily_min_price,
+						server_count,
+						MEDIAN(daily_min_price) OVER (
+								PARTITION BY cpu, ram_size, is_ecc, hdd_arr,
+										nvme_size, nvme_drives,
+										sata_size, sata_drives,
+										hdd_size, hdd_drives,
+										with_gpu, with_inic, with_hwr, with_rps
+								ORDER BY date
+								RANGE BETWEEN INTERVAL '90' DAY PRECEDING AND CURRENT ROW
+						) AS baseline_price
 				FROM config_daily_prices
-				WHERE date >= current_date - INTERVAL '90 days'
-				GROUP BY
-						cpu, ram_size, is_ecc, hdd_arr,
-						nvme_size, nvme_drives,
-						sata_size, sata_drives,
-						hdd_size, hdd_drives,
-						with_gpu, with_inic, with_hwr, with_rps
 		),
-		-- Calculate the price index by comparing daily prices to the baseline
 		config_price_index AS (
 				SELECT
-						cdp.date,
-						cdp.daily_min_price,
-						cdp.server_count,
-						cb.baseline_price,
-						-- Calculate ratio of current price to baseline
-						cdp.daily_min_price / NULLIF(cb.baseline_price, 0) AS price_ratio
-				FROM config_daily_prices cdp
-				JOIN config_baseline cb ON
-						cdp.cpu = cb.cpu AND
-						cdp.ram_size = cb.ram_size AND
-						cdp.is_ecc = cb.is_ecc AND
-						cdp.hdd_arr = cb.hdd_arr AND
-						cdp.nvme_size = cb.nvme_size AND
-						cdp.nvme_drives = cb.nvme_drives AND
-						cdp.sata_size = cb.sata_size AND
-						cdp.sata_drives = cb.sata_drives AND
-						cdp.hdd_size = cb.hdd_size AND
-						cdp.hdd_drives = cb.hdd_drives AND
-						cdp.with_gpu = cb.with_gpu AND
-						cdp.with_inic = cb.with_inic AND
-						cdp.with_hwr = cb.with_hwr AND
-						cdp.with_rps = cb.with_rps
+						date,
+						server_count,
+						daily_min_price / NULLIF(baseline_price, 0) AS price_ratio
+				FROM config_with_baseline
 		),
 		daily_price_index AS (
 				-- Consolidate to a single price index per day

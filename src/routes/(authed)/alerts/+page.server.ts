@@ -6,10 +6,15 @@ import {
   MAX_NAME_LENGTH,
   updateAlert,
 } from "$lib/api/backend/alerts";
-import { getUser } from "$lib/api/backend/user";
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  getUser,
+} from "$lib/api/backend/user";
 import { getCloudAlertsForUser } from "$lib/api/backend/cloud-alerts";
 import { MAX_PRICE, MIN_PRICE } from "$lib/constants";
+import { convertPrice, type CurrencyCode } from "$lib/currency";
 import {
+  error,
   fail,
   type Actions,
   type ServerLoad,
@@ -19,23 +24,28 @@ import {
 
 /** @type {import('./$types').PageServerLoad} */
 export const load: ServerLoad = async (event: ServerLoadEvent) => {
-  const db = event.platform?.env.DB;
+  const env = event.platform?.env;
+  const db = env?.DB;
+
+  if (!db) {
+    throw error(500, "Database binding is not configured");
+  }
 
   // Fetch cloud status data for server types and locations
   let cloudStatusData = null;
   try {
-    if (event.platform?.env?.CLOUD_STATUS) {
-      const cloudStatusWorker = event.platform.env.CLOUD_STATUS;
-      cloudStatusData = await cloudStatusWorker.getStatus();
+    const radarWorker = env?.RADAR_WORKER;
+    if (radarWorker) {
+      cloudStatusData = await radarWorker.getStatus();
     }
   } catch (error) {
     console.error("Failed to fetch cloud status data:", error);
   }
 
   const [alertResults, user, cloudAlerts] = await Promise.all([
-    getAlertsForUser(db!, event.locals.user!.id.toString()),
-    getUser(db!, event.locals.user!.id.toString()),
-    getCloudAlertsForUser(db!, event.locals.user!.id.toString()),
+    getAlertsForUser(db, event.locals.user!.id.toString()),
+    getUser(db, event.locals.user!.id.toString()),
+    getCloudAlertsForUser(db, event.locals.user!.id.toString()),
   ]);
 
   return {
@@ -47,10 +57,9 @@ export const load: ServerLoad = async (event: ServerLoadEvent) => {
     cloudStatusData,
     user: {
       discord_webhook_url: user?.discord_webhook_url,
-      notification_preferences: user?.notification_preferences || {
-        email: true,
-        discord: false,
-      },
+      webhook_url: user?.webhook_url,
+      notification_preferences:
+        user?.notification_preferences || DEFAULT_NOTIFICATION_PREFERENCES,
     },
   };
 };
@@ -85,18 +94,33 @@ function validateAlert(name: string, price: string, filter?: string) {
 
 export const actions: Actions = {
   add: async (event: RequestEvent) => {
-    const db = event.platform?.env.DB;
+    const env = event.platform?.env;
+    const db = env?.DB;
+
+    if (!db) {
+      return fail(500, {
+        success: false,
+        error: "Database binding is not configured.",
+      });
+    }
     const formData = await event.request.formData();
     const name = formData.get("name") as string;
     const filter = formData.get("filter") as string;
-    const price = formData.get("price") as string;
+    const priceInput = formData.get("price") as string;
+    const currency = (formData.get("currency") as CurrencyCode) || "EUR";
     const vatRateStr = formData.get("vatRate") as string;
     const emailNotifications = formData.get("emailNotifications") === "true";
     const discordNotifications =
       formData.get("discordNotifications") === "true";
+    const webhookNotifications =
+      formData.get("webhookNotifications") === "true";
+
+    // Convert price to EUR if entered in different currency
+    const priceInEur = convertPrice(Number(priceInput), currency, "EUR");
+    const price = Math.round(priceInEur).toString();
 
     // Validate that at least one notification method is selected
-    if (!emailNotifications && !discordNotifications) {
+    if (!emailNotifications && !discordNotifications && !webhookNotifications) {
       return fail(400, {
         success: false,
         error: "At least one notification method must be selected.",
@@ -104,7 +128,7 @@ export const actions: Actions = {
     }
 
     // Validate vatRate
-    const vatRateNum = parseInt(vatRateStr, 10);
+    const vatRateNum = parseFloat(vatRateStr);
     if (isNaN(vatRateNum)) {
       // Return specific error for vatRate if it's invalid
       return fail(400, {
@@ -120,7 +144,7 @@ export const actions: Actions = {
 
     // verify user is below the limit
     const isBelow = await isBelowMaxAlerts(
-      db!,
+      db,
       event.locals.user!.id.toString(),
     );
     if (!isBelow) {
@@ -129,7 +153,7 @@ export const actions: Actions = {
 
     try {
       await createAlert(
-        db!,
+        db,
         event.locals.user!.id.toString(),
         name,
         filter,
@@ -137,26 +161,42 @@ export const actions: Actions = {
         vatRateNum,
         emailNotifications,
         discordNotifications,
+        webhookNotifications,
       );
-    } catch {
-      console.error(e);
+    } catch (error) {
+      console.error(error);
       return fail(500, { success: false, error: "Failed to create alert" });
     }
 
     return { success: true };
   },
   edit: async (event: RequestEvent) => {
-    const db = event.platform?.env.DB;
+    const env = event.platform?.env;
+    const db = env?.DB;
+
+    if (!db) {
+      return fail(500, {
+        success: false,
+        error: "Database binding is not configured.",
+      });
+    }
     const formData = await event.request.formData();
     const name = formData.get("name") as string;
-    const price = formData.get("price") as string;
+    const priceInput = formData.get("price") as string;
+    const currency = (formData.get("currency") as CurrencyCode) || "EUR";
     const alertId = formData.get("alertId") as string;
     const emailNotifications = formData.get("emailNotifications") === "true";
     const discordNotifications =
       formData.get("discordNotifications") === "true";
+    const webhookNotifications =
+      formData.get("webhookNotifications") === "true";
+
+    // Convert price to EUR if entered in different currency
+    const priceInEur = convertPrice(Number(priceInput), currency, "EUR");
+    const price = Math.round(priceInEur).toString();
 
     // Validate that at least one notification method is selected
-    if (!emailNotifications && !discordNotifications) {
+    if (!emailNotifications && !discordNotifications && !webhookNotifications) {
       return fail(400, {
         success: false,
         error: "At least one notification method must be selected.",
@@ -171,23 +211,32 @@ export const actions: Actions = {
 
     try {
       await updateAlert(
-        db!,
+        db,
         event.locals.user!.id.toString(),
         alertId,
         name,
         price,
         emailNotifications,
         discordNotifications,
+        webhookNotifications,
       );
-    } catch {
-      console.error(e);
+    } catch (error) {
+      console.error(error);
       return fail(500, { success: false, error: "Failed to update alert" });
     }
 
     return { success: true };
   },
   delete: async (event: RequestEvent) => {
-    const db = event.platform?.env.DB;
+    const env = event.platform?.env;
+    const db = env?.DB;
+
+    if (!db) {
+      return fail(500, {
+        success: false,
+        error: "Database binding is not configured.",
+      });
+    }
     const formData = await event.request.formData();
     const alertId = formData.get("alertId") as string;
 
@@ -196,9 +245,9 @@ export const actions: Actions = {
     }
 
     try {
-      await deleteAlert(db!, alertId, event.locals.user!.id.toString());
-    } catch {
-      console.error(e);
+      await deleteAlert(db, alertId, event.locals.user!.id.toString());
+    } catch (error) {
+      console.error(error);
       return fail(500, { success: false, error: "Failed to delete alert" });
     }
 

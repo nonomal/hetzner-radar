@@ -7,36 +7,43 @@
 	import { onDestroy } from 'svelte';
 	import { db } from '../../stores/db';
 
-	export let lastUpdate: number;
-	export let threshold = 60 * 65; // in seconds
+	// The Hetzner import cadence is irregular (~80-120 min between snapshots, not
+	// hourly), so the threshold must sit comfortably above the real gap or the
+	// banner nags every cycle even when nothing is wrong. 150 min only fires on a
+	// genuinely stalled feed.
+	let { lastUpdate, threshold = 60 * 150 }: { lastUpdate: number; threshold?: number } = $props(); // threshold in seconds
 
-	let reloading = false;
-	let showElement = false;
-	let timer: unknown;
+	let reloading = $state(false);
+	let showElement = $state(false);
+	let timer: ReturnType<typeof setTimeout> | null = null;
 
-	$: if (lastUpdate) {
+	$effect(() => {
+		if (!lastUpdate) return;
+
 		const now = dayjs();
 		const lastUpdateDate = dayjs(lastUpdate * 1000);
-		console.log('last update', lastUpdateDate);
 		const elapsedSeconds = now.diff(lastUpdateDate, 'second');
-		console.log('elapsed seconds', elapsedSeconds);
 		const remainingTime = threshold - elapsedSeconds;
-		console.log('remaining time', remainingTime);
 
-		if (elapsedSeconds > threshold) {
+		if (elapsedSeconds >= threshold) {
 			showElement = true;
 		} else {
-			if (timer) {
+			if (timer !== null) {
 				clearTimeout(timer);
 			}
-			timer = setTimeout(() => {
+			if (remainingTime > 0) {
+				timer = setTimeout(() => {
+					showElement = true;
+					timer = null;
+				}, remainingTime * 1000);
+			} else {
 				showElement = true;
-			}, remainingTime * 1000);
+			}
 		}
-	}
+	});
 
 	onDestroy(() => {
-		if (timer) {
+		if (timer !== null) {
 			clearTimeout(timer);
 		}
 	});
@@ -51,7 +58,7 @@
 			color="primary"
 			size="xs"
 			disabled={reloading}
-			on:click={async () => {
+			onclick={async () => {
 				reloading = true;
 				if ($db) {
 					await reloadDB($db);

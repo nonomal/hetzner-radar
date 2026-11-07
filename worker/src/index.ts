@@ -7,7 +7,6 @@
  *
  * Required secrets (set via wrangler secret put):
  * - HETZNER_API_TOKEN: Token for accessing Hetzner Cloud API
- * - FORWARDEMAIL_API_KEY: API key for email notifications
  *
  * Environment variables (set in wrangler.jsonc):
  * - MAIN_APP_URL: URL of the main application (e.g., https://radar.iodev.org)
@@ -15,13 +14,18 @@
  * - AUCTION_IMPORT_INTERVAL_MS: How often to import auction data (default: 300000ms)
  * - HETZNER_AUCTION_API_URL: URL for Hetzner auction API (default: Hetzner's live data endpoint)
  *
+ * Email bindings:
+ * - EMAIL: Cloudflare Email Sending (send_email) for alert notifications
+ *
  * Database bindings:
  * - DB: D1 database for storing auction data (auctions and current_auctions tables)
  */
 
 import { WorkerEntrypoint } from 'cloudflare:workers';
+import { createMetrics } from '@else42/cf-worker-otel';
 import { CloudAvailabilityDO } from './cloud-availability-do';
 import { AuctionImportDO } from './auction-import-do';
+import type { EmailBinding } from './notifications/email-channel';
 
 interface Env {
 	CLOUD_STATUS_DO: DurableObjectNamespace<CloudAvailabilityDO>;
@@ -30,20 +34,56 @@ interface Env {
 	FETCH_INTERVAL_MS?: string;
 	ANALYTICS_ENGINE: AnalyticsEngineDataset;
 	MAIN_APP_URL?: string;
-	FORWARDEMAIL_API_KEY?: string;
+	EMAIL?: EmailBinding;
 	DB: D1Database;
 	AUCTION_IMPORT_INTERVAL_MS?: string;
 	HETZNER_AUCTION_API_URL?: string;
 	CF_ACCOUNT_ID?: string;
 	CF_BEARER_TOKEN?: string;
+	OTLP_ENDPOINT?: string;
+	OTLP_AUTH_TOKEN?: string;
 }
 
 export { CloudAvailabilityDO, AuctionImportDO };
 
 export default class CloudAvailabilityWorker extends WorkerEntrypoint<Env> {
+	private createMetrics() {
+		return createMetrics({
+			serviceName: 'server-radar-worker',
+			endpoint: this.env.OTLP_ENDPOINT,
+			token: this.env.OTLP_AUTH_TOKEN,
+		});
+	}
+
+	private routeLabel(pathname: string): string {
+		if (pathname.startsWith('/cloud/') || pathname === '/status' || pathname === '/') return 'cloud';
+		if (pathname.startsWith('/auction/')) return 'auction';
+		if (pathname === '/debug') return 'debug';
+		return 'unknown';
+	}
+
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
+		const metrics = this.createMetrics();
+		const start = Date.now();
+		let status = '500';
 
+		try {
+			const response = await this.handleFetch(request, url);
+			status = String(response.status);
+			return response;
+		} finally {
+			metrics.counter('cf_worker_requests_total', 1, {
+				method: request.method,
+				status,
+				route: this.routeLabel(url.pathname),
+			});
+			metrics.histogram('cf_worker_request_duration_ms', Date.now() - start);
+			this.ctx.waitUntil(metrics.flush());
+		}
+	}
+
+	private async handleFetch(request: Request, url: URL): Promise<Response> {
 		try {
 			// Route requests based on path
 			if (url.pathname.startsWith('/cloud/') || url.pathname === '/status' || url.pathname === '/') {
@@ -94,7 +134,7 @@ Combined:
 			}
 		} catch (e: unknown) {
 			console.error('Error in Worker fetch:', e);
-			return new Response(`Error processing request: ${e.message}`, { status: 500 });
+			return new Response(`Error processing request: ${(e as Error).message}`, { status: 500 });
 		}
 	}
 
@@ -105,7 +145,7 @@ Combined:
 			return await (stub as { getStatus(): Promise<unknown> }).getStatus();
 		} catch (e: unknown) {
 			console.error('Error in Worker getStatus RPC:', e);
-			throw new Error(`Error calling getStatus on DO: ${e instanceof Error ? e.message : String(e)}`);
+			throw new Error(`Error calling getStatus on DO: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
 		}
 	}
 
@@ -132,7 +172,7 @@ Combined:
 			).getHistoricalAvailability(options);
 		} catch (e: unknown) {
 			console.error('Error in Worker getHistoricalAvailability RPC:', e);
-			throw new Error(`Error calling getHistoricalAvailability on DO: ${e instanceof Error ? e.message : String(e)}`);
+			throw new Error(`Error calling getHistoricalAvailability on DO: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
 		}
 	}
 
@@ -143,7 +183,7 @@ Combined:
 			return await (stub as { getAuctionStats(): Promise<unknown> }).getAuctionStats();
 		} catch (e: unknown) {
 			console.error('Error in Worker getAuctionStats RPC:', e);
-			throw new Error(`Error calling getAuctionStats on DO: ${e instanceof Error ? e.message : String(e)}`);
+			throw new Error(`Error calling getAuctionStats on DO: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
 		}
 	}
 
@@ -183,7 +223,7 @@ Combined:
 								DB: this.env.DB ? 'Present' : 'MISSING',
 								ANALYTICS_ENGINE: this.env.ANALYTICS_ENGINE ? 'Present' : 'MISSING',
 								MAIN_APP_URL: this.env.MAIN_APP_URL || 'Not set',
-								FORWARDEMAIL_API_KEY: this.env.FORWARDEMAIL_API_KEY ? 'Present' : 'MISSING',
+								EMAIL: this.env.EMAIL ? 'Present' : 'MISSING',
 							},
 						},
 					},

@@ -1,7 +1,10 @@
+.code
 .wrangler
 .svelte-kit
 node_modules
 data
+!data/cpu-specs.json
+!data/hetzner-cpus.json
 build
 *.wasm
 /test-results/
@@ -12,3 +15,6 @@ build
 .dev.vars
 .vscode
 .direnv/
+.claude/
+__pycache__/
+*.pyc

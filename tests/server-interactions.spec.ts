@@ -1,4 +1,4 @@
-import test, { expect } from "./fixtures";
+import test, { expect, waitForAnalyzePageReady } from "./fixtures";
 
 test.describe("Server Interactions", () => {
   test("should open server detail drawer when clicking server card", async ({
@@ -7,8 +7,7 @@ test.describe("Server Interactions", () => {
     await page.goto("/analyze");
 
     // Wait for initial data load
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
 
     // Verify server cards are visible
     const serverCards = page.getByTestId("server-card");
@@ -29,8 +28,7 @@ test.describe("Server Interactions", () => {
     await page.goto("/analyze");
 
     // Wait for data load and click first server
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
     await page.getByTestId("server-card").first().click();
 
     // Wait for drawer to open
@@ -55,8 +53,7 @@ test.describe("Server Interactions", () => {
     await page.goto("/analyze");
 
     // Open server detail drawer
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
     await page.getByTestId("server-card").first().click();
 
     // Wait for drawer to open
@@ -68,16 +65,17 @@ test.describe("Server Interactions", () => {
       drawer.getByRole("heading", { name: "Auctions", exact: true }),
     ).toBeVisible();
 
-    // Wait for auctions to load (could show loading or actual data)
-    // Either "Loading auctions..." or auction rows should appear
-    const auctionTable = drawer.locator("table");
+    // Wait for auctions to load — either auction cards or "No matching auctions" message
+    // The loading state shows "Loading auctions..." text
+    const loadingText = drawer.getByText("Loading auctions...");
+    try {
+      await loadingText.waitFor({ state: "visible", timeout: 3000 });
+      await loadingText.waitFor({ state: "hidden", timeout: 15000 });
+    } catch {
+      // Loading was too fast or already complete
+    }
 
-    await expect(auctionTable).toBeVisible();
-
-    // Wait for either loading to finish or no auctions message
-    await page.waitForTimeout(3000);
-
-    // Should show either actual auctions or "No matching auctions found"
+    // Should show either actual auctions (with #ID format) or "No matching auctions found"
     const hasAuctions = await drawer.getByText(/^#\d+/).first().isVisible();
     const noAuctions = await drawer
       .getByText("No matching auctions found")
@@ -90,8 +88,7 @@ test.describe("Server Interactions", () => {
     await page.goto("/analyze");
 
     // Open drawer
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
     await page.getByTestId("server-card").first().click();
 
     // Wait for drawer to open
@@ -111,8 +108,7 @@ test.describe("Server Interactions", () => {
     await page.goto("/analyze");
 
     // Open drawer
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
     await page.getByTestId("server-card").first().click();
 
     // Wait for drawer to open
@@ -132,8 +128,7 @@ test.describe("Server Interactions", () => {
     await page.goto("/analyze");
 
     // Open drawer
-    await page.getByTestId("server-card").first().waitFor({ timeout: 10000 });
-    await page.waitForLoadState("networkidle");
+    await waitForAnalyzePageReady(page);
     await page.getByTestId("server-card").first().click();
 
     // Wait for drawer to open

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { session } from '$lib/stores/session';
 	import { addToast } from '$lib/stores/toast.js';
 	import {
@@ -14,23 +15,23 @@
 		StepIndicator
 	} from 'flowbite-svelte';
 	import { tick } from 'svelte';
-	import type { ActionData } from './$types';
-	export let email: string;
+	import type { ActionData, PageData } from './$types';
+	let email: string = $state('');
 
-	export let form: ActionData | undefined;
-	let authForm: HTMLFormElement;
+	let { form, data }: { form: ActionData | undefined; data: PageData } = $props();
+	let authForm: HTMLFormElement | undefined = $state();
 
-	let identifying = false;
-	let code: string = '';
+	let identifying = $state(false);
+	let code: string = $state('');
 
 	const IDENTIFY = 1,
 		AUTHENTICATE = 2;
 
 	const stepValues = ['Identify', 'Authenticate'];
 
-	let currentStep = IDENTIFY;
+	let currentStep = $state(IDENTIFY);
 
-	let codeInputs: HTMLInputElement[] = [];
+	let codeInputs: HTMLInputElement[] = $state([]);
 
 	// Handles input events on the code fields
 	async function handleCodeInput(index: number, event: Event) {
@@ -117,12 +118,9 @@
 				await tick();
 				codeInputs[focusIndex].focus();
 
-				// Auto-submit if we have a complete code
-				if (code.length === codeInputs.length) {
-					console.log('Code complete after paste, submitting', code);
-					await tick();
-					authForm.requestSubmit();
-				}
+				// No auto-submit here: assigning `code` above already triggers the
+				// $effect below, which submits once the code is complete. Doing it
+				// here as well fired two requests with the same OTP.
 			}
 		} catch (err) {
 			console.error('Failed to handle paste: ', err);
@@ -144,10 +142,16 @@
 		codeInputs[index] = node;
 	}
 
-	$: if (code.length === 6) {
-		console.log('Code is complete', code);
-		tick().then(() => authForm.requestSubmit());
-	}
+	// Deliberately NOT $state: the $effect below reads it as a guard, and making
+	// it reactive would re-run the effect when it flips back to false — with a
+	// still-complete `code` that would submit a second time.
+	let submitting = false;
+
+	$effect(() => {
+		if (code.length === 6 && !submitting) {
+			tick().then(() => authForm?.requestSubmit());
+		}
+	});
 </script>
 
 <div class="flex items-center justify-center px-3 py-10">
@@ -156,8 +160,8 @@
 		<StepIndicator
 			{currentStep}
 			steps={stepValues}
-			size="h-1.5"
-			class="[&>li>div]:dark:bg-gray-700"
+			size="xs"
+			class="dark:[&>li>div]:bg-gray-700"
 		/>
 
 		{#if currentStep === 1}
@@ -240,22 +244,32 @@
 				bind:this={authForm}
 				method="POST"
 				class="space-y-6"
-				on:submit={handleCodeSubmit}
+				onsubmit={handleCodeSubmit}
 				action="?/authenticate"
 				use:enhance={({ formData }) => {
 					// Correctly access formData
 					form = undefined; // Clear form state before submission attempt
+					submitting = true;
 					return async ({ result }) => {
+						submitting = false;
 						// Check result type before accessing data
 						if (result.type === 'success' && result.data?.success === true) {
 							// Assuming result.data.session is of type Session | null
-							session.set(result.data?.session as any); // Cast to 'any' for now, refine if Session type is available
+							session.set(result.data?.session as App.Session | null);
 							addToast({
 								color: 'green',
 								message: 'Signed in successfully.',
 								icon: 'success'
 							});
-							await goto('/analyze');
+							const target = (result.data?.redirectTo as string) ?? resolve('/analyze');
+							// Resuming OAuth lands either on a server route (/api/auth/...)
+							// or straight on the client's absolute callback URL. Neither is
+							// a SvelteKit page, so goto() cannot route to them.
+							if (target.startsWith('/api/') || /^https?:\/\//.test(target)) {
+								window.location.assign(target);
+							} else {
+								await goto(target);
+							}
 						} else if (result.type === 'failure') {
 							// Construct ActionData for failure case
 							form = {
@@ -286,30 +300,33 @@
 				<div class="flex justify-center gap-x-3 py-2 md:text-lg">
 					<input type="hidden" name="email" bind:value={email} />
 					<input type="hidden" name="code" bind:value={code} />
+					{#if data.oauthResume}
+						<input type="hidden" name="oauth_resume" value={data.oauthResume.split('?')[1] ?? ''} />
+					{/if}
 					{#each Array(6) as _, index (index)}
 						<input
 							use:registerInput={index}
 							class="block size-[40px] rounded-md border-gray-200 text-center text-lg caret-transparent shadow-inner focus:border-0
                                  focus:ring-1
                                  focus:ring-orange-500
-                                 focus:outline-none disabled:pointer-events-none disabled:opacity-50 md:text-3xl
+                                 focus:outline-hidden disabled:pointer-events-none disabled:opacity-50 md:text-3xl
                                  lg:size-[55px] dark:border-gray-600
-                                 dark:bg-gray-700 dark:text-neutral-400 dark:placeholder-neutral-500
+                                 dark:bg-gray-700 dark:text-gray-400 dark:placeholder-neutral-500
                                 dark:focus:ring-neutral-600 dark:focus:ring-orange-400
                                 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
 							type="tel"
 							inputmode="numeric"
 							autocomplete="one-time-code"
 							maxlength="1"
-							on:input={(e) => handleCodeInput(index, e)}
-							on:keydown={(e) => handleCodeKeyDown(index, e)}
-							on:paste={handleCodePaste}
+							oninput={(e) => handleCodeInput(index, e)}
+							onkeydown={(e) => handleCodeKeyDown(index, e)}
+							onpaste={handleCodePaste}
 							required
 						/>
 					{/each}
 				</div>
 				<div class="flex w-full items-center justify-between">
-					<Button outline color="alternative" type="button" on:click={() => (currentStep = 1)}>
+					<Button outline color="alternative" type="button" onclick={() => (currentStep = 1)}>
 						Back
 					</Button>
 

@@ -1,17 +1,27 @@
 <script lang="ts">
-	type SliderSizeType = string | number | FileSizeReturnArray | FileSizeReturnObject;
+type SliderSizeType = string | number | FilesizeArray | FilesizeObject;
 
 	import { replaceState } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { getFormattedDiskSize, getFormattedMemorySize } from '$lib/disksize';
 	import {
 		decodeFilterString,
-		defaultFilter,
+		createDefaultFilter,
 		encodeFilter,
 		getFilterFromURL,
 		loadFilter,
 		type ServerFilter
 	} from '$lib/filter';
+	import {
+		DISK_UNIT_GB,
+		HDD_MAX_DEVICES,
+		HDD_PER_DISK_MAX,
+		NVME_MAX_DEVICES,
+		NVME_PER_DISK_MAX,
+		SATA_MAX_DEVICES,
+		SATA_PER_DISK_MAX,
+		diskSizeCeiling
+	} from '@server-radar/filter-spec/constants';
 	import { filter as filterStore } from '$lib/stores/filter';
 	import { addToast } from '$lib/stores/toast';
 	import { debounce } from '$lib/util';
@@ -26,11 +36,12 @@
 		faHardDrive,
 		faMemory,
 		faMicrochip,
+		faRotateLeft,
 		faStopwatch,
 		faTags
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
-	import type { FileSizeReturnArray, FileSizeReturnObject } from 'filesize';
+import type { FilesizeArray, FilesizeObject } from 'filesize';
 	import { Button, ButtonGroup, Label, MultiSelect, Toggle } from 'flowbite-svelte';
 	import { onMount } from 'svelte';
 	import { RangeSlider } from 'svelte-range-slider-pips';
@@ -51,23 +62,110 @@
 		damping: 1
 	};
 
-	let filter = $state({ ...defaultFilter });
-	let hasStoredFilter = false;
+	// Collapsible section states (collapsed by default for less common filters)
+	let nvmeCollapsed = $state(true);
+	let sataCollapsed = $state(true);
+	let hddCollapsed = $state(true);
+	let extrasCollapsed = $state(true);
 
-	// Log initial state for debugging
-	console.log('ServerFilter: Initial filter state created with defaultFilter', () => filter);
-	console.log('ServerFilter: Initial filterStore value', $filterStore);
+	let filter = $state(createDefaultFilter());
+
+	// Dynamic slider max based on size mode. `diskSizeCeiling` encodes the
+	// per-disk/total distinction once, in the shared spec, rather than three times
+	// here — the alert matcher reads the same geometry.
+	let nvmeSizeMax = $derived(
+		diskSizeCeiling(filter.ssdNvmeSizeMode, NVME_PER_DISK_MAX, NVME_MAX_DEVICES)
+	);
+	let sataSizeMax = $derived(
+		diskSizeCeiling(filter.ssdSataSizeMode, SATA_PER_DISK_MAX, SATA_MAX_DEVICES)
+	);
+	let hddSizeMax = $derived(
+		diskSizeCeiling(filter.hddSizeMode, HDD_PER_DISK_MAX, HDD_MAX_DEVICES)
+	);
+
+	/**
+	 * The three disk types, which differ only in which filter fields they read.
+	 * This replaces three byte-identical clamp effects.
+	 */
+	const DISK_SIZE_FIELDS = [
+		{
+			mode: 'ssdNvmeSizeMode',
+			size: 'ssdNvmeInternalSize',
+			perDiskMax: NVME_PER_DISK_MAX
+		},
+		{
+			mode: 'ssdSataSizeMode',
+			size: 'ssdSataInternalSize',
+			perDiskMax: SATA_PER_DISK_MAX
+		},
+		{ mode: 'hddSizeMode', size: 'hddInternalSize', perDiskMax: HDD_PER_DISK_MAX }
+	] as const satisfies ReadonlyArray<{
+		mode: keyof ServerFilter;
+		size: keyof ServerFilter;
+		perDiskMax: number;
+	}>;
+
+	// Deliberately a plain object, not $state: the effect below both reads and
+	// writes it, and reactive prev-value trackers make an effect retrigger itself.
+	const prevSizeModes: Partial<Record<string, string>> = {};
+
+	/**
+	 * Clamps size sliders when a disk type switches from `total` back to per-disk.
+	 *
+	 * This genuinely is an effect rather than a `$derived` — it writes corrected
+	 * values back into `filter` in response to a transition, which derivation
+	 * cannot express. The duplication was the problem, not the `$effect`.
+	 */
+	$effect(() => {
+		for (const { mode, size, perDiskMax } of DISK_SIZE_FIELDS) {
+			const currentMode = filter[mode] as string;
+			const wasTotal = prevSizeModes[mode] === 'total';
+			prevSizeModes[mode] = currentMode;
+
+			if (!wasTotal || currentMode === 'total') continue;
+
+			const [lo, hi] = filter[size] as [number, number];
+			const clamped: [number, number] = [Math.min(lo, perDiskMax), Math.min(hi, perDiskMax)];
+			if (clamped[0] !== lo || clamped[1] !== hi) {
+				filter = { ...filter, [size]: clamped };
+			}
+		}
+	});
 
 	// Initialize the filter store immediately with default values if it's null
-	// This ensures consistent state between server and client rendering
 	if ($filterStore === null) {
-		console.log('ServerFilter: Initializing filter store with default values');
-		filterStore.set({ ...defaultFilter });
+		filterStore.set(createDefaultFilter());
+	}
+
+	// Parse collapsed state from URL param (format: "nvme,sata,hdd,extras" for expanded sections)
+	function parseExpandedSections(param: string | null): void {
+		if (!param) return; // Keep defaults if no param
+		const expanded = param.split(',');
+		nvmeCollapsed = !expanded.includes('nvme');
+		sataCollapsed = !expanded.includes('sata');
+		hddCollapsed = !expanded.includes('hdd');
+		extrasCollapsed = !expanded.includes('extras');
+	}
+
+	// Build expanded sections param
+	function getExpandedSectionsParam(): string | null {
+		const expanded: string[] = [];
+		if (!nvmeCollapsed) expanded.push('nvme');
+		if (!sataCollapsed) expanded.push('sata');
+		if (!hddCollapsed) expanded.push('hdd');
+		if (!extrasCollapsed) expanded.push('extras');
+		return expanded.length > 0 ? expanded.join(',') : null;
 	}
 
 	onMount(() => {
 		const urlFilter = getFilterFromURL($page.url.searchParams);
 		const storedFilterValue = loadFilter();
+		const base = createDefaultFilter();
+
+		// Load collapsed state from URL
+		parseExpandedSections($page.url.searchParams.get('expanded'));
+
+		Object.assign(filter, base);
 
 		if (urlFilter) {
 			Object.assign(filter, urlFilter);
@@ -77,7 +175,6 @@
 				icon: 'success'
 			});
 		} else if (storedFilterValue) {
-			hasStoredFilter = true;
 			Object.assign(filter, storedFilterValue);
 			addToast({
 				color: 'green',
@@ -85,16 +182,34 @@
 				icon: 'success'
 			});
 		}
-		// No 'else' needed as filter is already initialized with default
 	});
 
 	function updateUrl(newFilter: ServerFilter | null) {
 		if (newFilter && typeof window !== 'undefined') {
 			const newUrl = new URL(window.location.href);
 			newUrl.searchParams.set('filter', encodeFilter(newFilter));
-			// Use SvelteKit's replaceState to update URL without navigation
-			replaceState(newUrl, window.history.state);
+
+			// Save expanded sections state
+			const expandedParam = getExpandedSectionsParam();
+			if (expandedParam) {
+				newUrl.searchParams.set('expanded', expandedParam);
+			} else {
+				newUrl.searchParams.delete('expanded');
+			}
+
+			 
+			replaceState(newUrl.pathname + newUrl.search, window.history.state);
 		}
+	}
+
+	function resetFilter() {
+		const base = createDefaultFilter();
+		filter = { ...base };
+		addToast({
+			color: 'green',
+			message: 'Filter reset to defaults',
+			icon: 'success'
+		});
 	}
 
 	const debouncedUpdateUrl = debounce(updateUrl, 500); // 500ms delay
@@ -106,64 +221,88 @@
 	$effect(() => {
 		const currentFilterState = JSON.stringify(filter);
 
-		// Only update if the filter has actually changed and we have a previous state
-		if (previousFilterState && currentFilterState !== previousFilterState) {
-			console.log('ServerFilter: Filter changed, updating store with:', filter);
-			console.log('ServerFilter: Previous filterStore value:', $filterStore);
+		// Update if the filter has actually changed
+		// Also update on first load (when previousFilterState is empty) to sync URL filter to store
+		const isFirstLoad = previousFilterState === '';
+		const hasChanged = currentFilterState !== previousFilterState;
 
+		if (hasChanged) {
 			// Update the store immediately for reactivity elsewhere (like data fetching)
 			filterStore.set({ ...filter });
 
-			// Update the URL only after a delay
-			debouncedUpdateUrl({ ...filter });
+			// Only update URL after user changes (not on initial load from URL)
+			if (!isFirstLoad) {
+				debouncedUpdateUrl({ ...filter });
+			}
 		}
 
 		previousFilterState = currentFilterState;
-
-		console.log('ServerFilter: New filterStore value after update:', $filterStore);
 	});
 
-	function updateFilterFromUrl(newFilter: ServerFilter | null) {
-		if (newFilter) {
-			// Reassign the state object to ensure reactivity update
-			filter = { ...filter, ...newFilter };
+	// Track collapsed state and update URL when it changes
+	let previousExpandedState = $state('');
+	$effect(() => {
+		const currentExpandedState = getExpandedSectionsParam() ?? '';
+		if (previousExpandedState !== '' && currentExpandedState !== previousExpandedState) {
+			debouncedUpdateUrl({ ...filter });
 		}
+		previousExpandedState = currentExpandedState;
+	});
+
+function updateFilterFromUrl(newFilter: ServerFilter | null) {
+	if (!newFilter) {
+		return;
 	}
+
+	const base = createDefaultFilter();
+	Object.assign(filter, base, newFilter);
+}
+
+	// Track the last URL filter string to detect ACTUAL URL changes (not just filter state changes)
+	let lastUrlFilterString = $state<string | null>(null);
 
 	$effect(() => {
 		const filterString = $page.url.searchParams.get('filter');
-		if (filterString) {
-			console.log('ServerFilter: Found filter in URL:', filterString);
-			const decodedFilter = decodeFilterString(filterString);
-			// Avoid infinite loop by checking if filter actually changed
-			if (JSON.stringify(decodedFilter) !== JSON.stringify(filter)) {
-				console.log('ServerFilter: Updating filter from URL with:', decodedFilter);
-				updateFilterFromUrl(decodedFilter);
+
+		// Only update if the URL filter string ACTUALLY changed
+		// This prevents the effect from reverting user changes when they modify the filter
+		// (since the URL won't be updated until the debounced updateUrl runs)
+		if (filterString !== lastUrlFilterString) {
+			lastUrlFilterString = filterString;
+
+			if (filterString) {
+				const decodedFilter = decodeFilterString(filterString);
+				if (decodedFilter) {
+					updateFilterFromUrl(decodedFilter);
+				}
 			}
 		}
 	});
 
-	// Variables for displaying formatted sizes - using $state to satisfy linter/reactivity tracking
-	let ramSizeLower = $state<SliderSizeType>('');
-	let ramSizeUpper = $state<SliderSizeType>('');
-	let ssdNvmeSizeLower = $state<SliderSizeType>('');
-	let ssdNvmeSizeUpper = $state<SliderSizeType>('');
-	let ssdSataSizeLower = $state<SliderSizeType>('');
-	let ssdSataSizeUpper = $state<SliderSizeType>('');
-	let hddSizeLower = $state<SliderSizeType>('');
-	let hddSizeUpper = $state<SliderSizeType>('');
-
-	$effect(() => {
-		// Update formatted sizes when filter changes
-		ramSizeLower = getFormattedMemorySize(filter.ramInternalSize[0]);
-		ramSizeUpper = getFormattedMemorySize(filter.ramInternalSize[1]);
-		ssdNvmeSizeLower = getFormattedDiskSize(filter.ssdNvmeInternalSize[0], 500);
-		ssdNvmeSizeUpper = getFormattedDiskSize(filter.ssdNvmeInternalSize[1], 500);
-		ssdSataSizeLower = getFormattedDiskSize(filter.ssdSataInternalSize[0], 500);
-		ssdSataSizeUpper = getFormattedDiskSize(filter.ssdSataInternalSize[1], 500);
-		hddSizeLower = getFormattedDiskSize(filter.hddInternalSize[0], 500);
-		hddSizeUpper = getFormattedDiskSize(filter.hddInternalSize[1], 500);
-	});
+	// Formatted slider labels. These are pure functions of `filter`, so they are
+	// derived rather than assigned from an effect — the previous version declared
+	// them as $state "to satisfy linter/reactivity tracking" and wrote all eight
+	// from a single $effect, which is derivation spelled as a side effect.
+	let ramSizeLower: SliderSizeType = $derived(getFormattedMemorySize(filter.ramInternalSize[0]));
+	let ramSizeUpper: SliderSizeType = $derived(getFormattedMemorySize(filter.ramInternalSize[1]));
+	let ssdNvmeSizeLower: SliderSizeType = $derived(
+		getFormattedDiskSize(filter.ssdNvmeInternalSize[0], DISK_UNIT_GB)
+	);
+	let ssdNvmeSizeUpper: SliderSizeType = $derived(
+		getFormattedDiskSize(filter.ssdNvmeInternalSize[1], DISK_UNIT_GB)
+	);
+	let ssdSataSizeLower: SliderSizeType = $derived(
+		getFormattedDiskSize(filter.ssdSataInternalSize[0], DISK_UNIT_GB)
+	);
+	let ssdSataSizeUpper: SliderSizeType = $derived(
+		getFormattedDiskSize(filter.ssdSataInternalSize[1], DISK_UNIT_GB)
+	);
+	let hddSizeLower: SliderSizeType = $derived(
+		getFormattedDiskSize(filter.hddInternalSize[0], DISK_UNIT_GB)
+	);
+	let hddSizeUpper: SliderSizeType = $derived(
+		getFormattedDiskSize(filter.hddInternalSize[1], DISK_UNIT_GB)
+	);
 </script>
 
 <!-- Header and Toggle Button - Always Render -->
@@ -171,23 +310,32 @@
 	<!-- Regular Layout - Hidden when collapsed on desktop but visible on mobile -->
 	<div class="flex items-center justify-between py-2 {isFilterCollapsed ? 'sm:hidden' : ''}">
 		<h1 class="text-xl font-semibold dark:text-white">Filter Settings</h1>
-		<Button
-			color="alternative"
-			size="sm"
-			class="!p-2"
-			onclick={() => (isFilterCollapsed = !isFilterCollapsed)}
-			aria-label={isFilterCollapsed ? 'Expand filter' : 'Collapse filter'}
-		>
-			{#if isFilterCollapsed}
-				<FontAwesomeIcon class="block sm:hidden" icon={faChevronDown} />
-				<!-- Corrected: Down when collapsed -->
-				<FontAwesomeIcon class="hidden sm:block" icon={faChevronRight} />
-			{:else}
-				<FontAwesomeIcon class="block sm:hidden" icon={faChevronUp} />
-				<!-- Corrected: Up when expanded -->
-				<FontAwesomeIcon class="hidden sm:block" icon={faChevronLeft} />
-			{/if}
-		</Button>
+		<div class="flex gap-1">
+			<Button
+				color="alternative"
+				size="sm"
+				class="p-2!"
+				onclick={resetFilter}
+				aria-label="Reset filter to defaults"
+			>
+				<FontAwesomeIcon icon={faRotateLeft} />
+			</Button>
+			<Button
+				color="alternative"
+				size="sm"
+				class="p-2!"
+				onclick={() => (isFilterCollapsed = !isFilterCollapsed)}
+				aria-label={isFilterCollapsed ? 'Expand filter' : 'Collapse filter'}
+			>
+				{#if isFilterCollapsed}
+					<span class="block sm:hidden"><FontAwesomeIcon icon={faChevronDown} /></span>
+					<span class="hidden sm:block"><FontAwesomeIcon icon={faChevronRight} /></span>
+				{:else}
+					<span class="block sm:hidden"><FontAwesomeIcon icon={faChevronUp} /></span>
+					<span class="hidden sm:block"><FontAwesomeIcon icon={faChevronLeft} /></span>
+				{/if}
+			</Button>
+		</div>
 	</div>
 
 	<!-- Collapsed Desktop View - Only visible when collapsed on desktop -->
@@ -196,7 +344,7 @@
 			<Button
 				color="alternative"
 				size="sm"
-				class="mb-4 !p-2"
+				class="mb-4 p-2!"
 				onclick={() => (isFilterCollapsed = !isFilterCollapsed)}
 				aria-label="Expand filter"
 			>
@@ -212,36 +360,73 @@
 	<ul class="space-y-2 font-medium {isFilterCollapsed ? 'hidden' : ''}" data-testid="server-filter">
 		<!-- Location Filters -->
 		<li class="flex items-center justify-between">
-			<h2 class="flex items-center dark:text-white">
+			<h2 class="flex items-center text-base font-semibold dark:text-white">
 				<FontAwesomeIcon class="me-1 h-4 w-4" icon={faGlobe} /> Location
 			</h2>
 		</li>
 		<li>
-			<Toggle
-				size="small"
-				checked={filter.locationGermany}
-				onchange={(e: Event) => {
-					const target = e.target as HTMLInputElement;
-					console.log('Germany toggle changed:', target.checked);
-					filter = { ...filter, locationGermany: target.checked };
-				}}>Germany</Toggle
-			>
+			<div class="flex items-center justify-between">
+				<Label class="text-sm">Germany</Label>
+				<Toggle
+					size="small"
+					checked={filter.locationGermany}
+					onchange={(e: Event) => {
+						const target = e.target as HTMLInputElement;
+						filter = { ...filter, locationGermany: target.checked };
+					}}
+				/>
+			</div>
 		</li>
 		<li>
-			<Toggle
-				size="small"
-				checked={filter.locationFinland}
-				onchange={(e: Event) => {
-					const target = e.target as HTMLInputElement;
-					console.log('Finland toggle changed:', target.checked);
-					filter = { ...filter, locationFinland: target.checked };
-				}}>Finland</Toggle
-			>
+			<div class="flex items-center justify-between">
+				<Label class="text-sm">Finland</Label>
+				<Toggle
+					size="small"
+					checked={filter.locationFinland}
+					onchange={(e: Event) => {
+						const target = e.target as HTMLInputElement;
+						filter = { ...filter, locationFinland: target.checked };
+					}}
+				/>
+			</div>
+		</li>
+
+		<!-- Server Type Filters -->
+		<li class="flex items-center justify-between">
+			<h2 class="flex items-center text-base font-semibold dark:text-white">
+				<FontAwesomeIcon class="me-1 h-4 w-4" icon={faTags} /> Server Type
+			</h2>
+		</li>
+		<li>
+			<div class="flex items-center justify-between">
+				<Label class="text-sm">Auction</Label>
+				<Toggle
+					size="small"
+					checked={filter.showAuction}
+					onchange={(e: Event) => {
+						const target = e.target as HTMLInputElement;
+						filter = { ...filter, showAuction: target.checked };
+					}}
+				/>
+			</div>
+		</li>
+		<li>
+			<div class="flex items-center justify-between">
+				<Label class="text-sm">Standard</Label>
+				<Toggle
+					size="small"
+					checked={filter.showStandard}
+					onchange={(e: Event) => {
+						const target = e.target as HTMLInputElement;
+						filter = { ...filter, showStandard: target.checked };
+					}}
+				/>
+			</div>
 		</li>
 
 		<!-- Datacenter Filters -->
 		<li>
-			<h2 class="dark:text-white">
+			<h2 class="text-base font-semibold dark:text-white">
 				<FontAwesomeIcon class="me-2 h-4 w-4" icon={faBoxesStacked} />Datacenter
 			</h2>
 		</li>
@@ -256,34 +441,37 @@
 
 		<!-- CPU Filters -->
 		<li>
-			<h2 class="dark:text-white">
+			<h2 class="text-base font-semibold dark:text-white">
 				<FontAwesomeIcon class="me-2 h-4 w-4" icon={faMicrochip} />CPU
 			</h2>
 		</li>
-		<li><Label class="text-sm">Vendor</Label></li>
 		<li>
-			<Toggle
-				size="small"
-				checked={filter.cpuIntel}
-				onchange={(e: Event) => {
-					const target = e.target as HTMLInputElement;
-					console.log('Intel CPU toggle changed:', target.checked);
-					filter = { ...filter, cpuIntel: target.checked };
-				}}>Intel</Toggle
-			>
+			<div class="flex items-center justify-between">
+				<Label class="text-sm">Intel</Label>
+				<Toggle
+					size="small"
+					checked={filter.cpuIntel}
+					onchange={(e: Event) => {
+						const target = e.target as HTMLInputElement;
+						filter = { ...filter, cpuIntel: target.checked };
+					}}
+				/>
+			</div>
 		</li>
 		<li>
-			<Toggle
-				size="small"
-				checked={filter.cpuAMD}
-				onchange={(e: Event) => {
-					const target = e.target as HTMLInputElement;
-					console.log('AMD CPU toggle changed:', target.checked);
-					filter = { ...filter, cpuAMD: target.checked };
-				}}>AMD</Toggle
-			>
+			<div class="flex items-center justify-between">
+				<Label class="text-sm">AMD</Label>
+				<Toggle
+					size="small"
+					checked={filter.cpuAMD}
+					onchange={(e: Event) => {
+						const target = e.target as HTMLInputElement;
+						filter = { ...filter, cpuAMD: target.checked };
+					}}
+				/>
+			</div>
 		</li>
-		<li><h2 class="dark:text-white">Model</h2></li>
+		<li><h3 class="text-sm font-semibold text-gray-700 dark:text-gray-200">Model</h3></li>
 		<li>
 			<MultiSelect
 				class="text-sm"
@@ -292,10 +480,60 @@
 				size="sm"
 			/>
 		</li>
+		<li class="flex justify-between">
+			<Label class="text-sm">Cores</Label>
+			<span class="ml-2 text-right dark:text-gray-400">
+				{#if filter.cpuCores[0] === filter.cpuCores[1]}
+					{filter.cpuCores[0]}
+				{:else}
+					{filter.cpuCores[0]} – {filter.cpuCores[1]}
+				{/if}
+			</span>
+		</li>
+		<li>
+			<RangeSlider
+				bind:values={filter.cpuCores}
+				min={0}
+				max={128}
+				step={2}
+				hoverable={false}
+				{springValues}
+				range
+				pushy
+				on:change={() => {
+					filter = { ...filter };
+				}}
+			/>
+		</li>
+		<li class="flex justify-between">
+			<Label class="text-sm">Threads</Label>
+			<span class="ml-2 text-right dark:text-gray-400">
+				{#if filter.cpuThreads[0] === filter.cpuThreads[1]}
+					{filter.cpuThreads[0]}
+				{:else}
+					{filter.cpuThreads[0]} – {filter.cpuThreads[1]}
+				{/if}
+			</span>
+		</li>
+		<li>
+			<RangeSlider
+				bind:values={filter.cpuThreads}
+				min={0}
+				max={256}
+				step={2}
+				hoverable={false}
+				{springValues}
+				range
+				pushy
+				on:change={() => {
+					filter = { ...filter };
+				}}
+			/>
+		</li>
 
 		<!-- Memory Filters -->
 		<li>
-			<h2 class="dark:text-white">
+			<h2 class="text-base font-semibold dark:text-white">
 				<FontAwesomeIcon class="me-2 h-4 w-4" icon={faMemory} />Memory
 			</h2>
 		</li>
@@ -319,9 +557,7 @@
 				pips
 				range
 				pushy
-				on:change={(e) => {
-					console.log('RAM size slider changed:', e.detail);
-					// Force a filter update by creating a new object
+				on:change={() => {
 					filter = { ...filter };
 				}}
 			/>
@@ -330,34 +566,25 @@
 			<div class="flex items-center justify-between">
 				<Label class="text-sm">ECC</Label>
 				<div>
-					<ButtonGroup class="flex">
+					<ButtonGroup size="sm">
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('ECC button clicked: true');
-								// Create a new object to ensure reactivity
 								filter = { ...filter, extrasECC: true };
-								console.log('Filter after update:', filter);
 							}}
 							checked={filter.extrasECC === true}>yes</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('ECC button clicked: false');
-								// Create a new object to ensure reactivity
 								filter = { ...filter, extrasECC: false };
-								console.log('Filter after update:', filter);
 							}}
 							checked={filter.extrasECC === false}>no</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('ECC button clicked: null');
-								// Create a new object to ensure reactivity
 								filter = { ...filter, extrasECC: null };
-								console.log('Filter after update:', filter);
 							}}
 							checked={filter.extrasECC === null}>any</Button
 						>
@@ -368,342 +595,433 @@
 
 		<!-- Disk Filters -->
 		<li>
-			<h2 class="dark:text-white">
-				<FontAwesomeIcon class="me-2 h-4 w-4" icon={faHardDrive} />Disks
-			</h2>
+			<div class="flex items-center justify-between">
+				<h2 class="text-base font-semibold dark:text-white">
+					<FontAwesomeIcon class="me-2 h-4 w-4" icon={faHardDrive} />Disks
+				</h2>
+				<ButtonGroup size="sm">
+					<Button
+						size="xs"
+						onclick={() => {
+							filter = { ...filter, diskMode: 'and' };
+						}}
+						checked={filter.diskMode !== 'or'}>all</Button
+					>
+					<Button
+						size="xs"
+						onclick={() => {
+							filter = { ...filter, diskMode: 'or' };
+						}}
+						checked={filter.diskMode === 'or'}>any</Button
+					>
+				</ButtonGroup>
+			</div>
 		</li>
 
 		<!-- SSD (NVMe) Filters -->
-		<li>
-			<h3 class="dark:text-white">SSDs (NVMe)</h3>
-		</li>
-		<li class="flex justify-between">
-			<Label class="text-sm">Devices</Label>
-			<span class="ml-2 text-right dark:text-gray-400">
-				{#if filter.ssdNvmeCount[0] === filter.ssdNvmeCount[1]}
-					{filter.ssdNvmeCount[0] === 0 ? 'none' : filter.ssdNvmeCount[0]}
-				{:else}
-					{filter.ssdNvmeCount[0]} – {filter.ssdNvmeCount[1]}
+		<li class="border-l-2 border-gray-200 pl-3 dark:border-gray-600">
+			<div class="space-y-3">
+				<button
+					type="button"
+					class="flex w-full items-center justify-between text-left"
+					onclick={() => (nvmeCollapsed = !nvmeCollapsed)}
+				>
+					<h3 class="text-sm font-semibold text-gray-700 dark:text-gray-200">SSDs (NVMe)</h3>
+					<FontAwesomeIcon
+						icon={nvmeCollapsed ? faChevronDown : faChevronUp}
+						class="h-3 w-3 text-gray-500"
+					/>
+				</button>
+				{#if !nvmeCollapsed}
+					<div class="flex justify-between">
+						<Label class="text-sm">Devices</Label>
+						<span class="ml-2 text-right dark:text-gray-400">
+							{#if filter.ssdNvmeCount[0] === filter.ssdNvmeCount[1]}
+								{filter.ssdNvmeCount[0] === 0 ? 'none' : filter.ssdNvmeCount[0]}
+							{:else}
+								{filter.ssdNvmeCount[0]} – {filter.ssdNvmeCount[1]}
+							{/if}
+						</span>
+					</div>
+					<RangeSlider
+						bind:values={filter.ssdNvmeCount}
+						min={0}
+						max={8}
+						hoverable={false}
+						{springValues}
+						pips
+						range
+						pushy
+						on:change={() => {
+							filter = { ...filter };
+						}}
+					/>
+					<div class="flex justify-between">
+						<Label class="text-sm"
+							>{filter.ssdNvmeSizeMode === 'total' ? 'Total Size' : 'Size/Disk'}</Label
+						>
+						<span class="ml-2 text-right dark:text-gray-400">
+							{#if ssdNvmeSizeLower === ssdNvmeSizeUpper}
+								{ssdNvmeSizeLower}
+							{:else}
+								{ssdNvmeSizeLower} – {ssdNvmeSizeUpper}
+							{/if}
+						</span>
+					</div>
+					<RangeSlider
+						bind:values={filter.ssdNvmeInternalSize}
+						min={0}
+						max={nvmeSizeMax}
+						hoverable={false}
+						{springValues}
+						pips
+						range
+						pushy
+						on:change={() => {
+							filter = { ...filter };
+						}}
+					/>
+					<div class="flex items-center justify-between">
+						<Label class="text-sm">Filter by</Label>
+						<ButtonGroup size="sm">
+							<Button
+								size="xs"
+								onclick={() => {
+									filter = { ...filter, ssdNvmeSizeMode: 'per-disk' };
+								}}
+								checked={filter.ssdNvmeSizeMode !== 'total'}>per disk</Button
+							>
+							<Button
+								size="xs"
+								onclick={() => {
+									filter = { ...filter, ssdNvmeSizeMode: 'total' };
+								}}
+								checked={filter.ssdNvmeSizeMode === 'total'}>total</Button
+							>
+						</ButtonGroup>
+					</div>
 				{/if}
-			</span>
-		</li>
-		<li>
-			<RangeSlider
-				bind:values={filter.ssdNvmeCount}
-				min={0}
-				max={8}
-				hoverable={false}
-				{springValues}
-				pips
-				range
-				pushy
-				on:change={(e) => {
-					console.log('SSD NVMe count slider changed:', e.detail);
-					// Force a filter update by creating a new object
-					filter = { ...filter };
-				}}
-			/>
-		</li>
-		<li class="flex justify-between">
-			<Label class="text-sm">Size</Label>
-			<span class="ml-2 text-right dark:text-gray-400">
-				{#if ssdNvmeSizeLower === ssdNvmeSizeUpper}
-					{ssdNvmeSizeLower}
-				{:else}
-					{ssdNvmeSizeLower} – {ssdNvmeSizeUpper}
-				{/if}
-			</span>
-		</li>
-		<li>
-			<RangeSlider
-				bind:values={filter.ssdNvmeInternalSize}
-				min={0}
-				max={18}
-				hoverable={false}
-				{springValues}
-				pips
-				range
-				pushy
-				on:change={(e) => {
-					console.log('SSD NVMe size slider changed:', e.detail);
-					// Force a filter update by creating a new object
-					filter = { ...filter };
-				}}
-			/>
+			</div>
 		</li>
 
 		<!-- SSD (SATA) Filters -->
-		<li>
-			<h3 class="dark:text-white">SSDs (SATA)</h3>
-		</li>
-		<li class="flex justify-between">
-			<Label class="text-sm">Devices</Label>
-			<span class="ml-2 text-right dark:text-gray-400">
-				{#if filter.ssdSataCount[0] === filter.ssdSataCount[1]}
-					{filter.ssdSataCount[0] === 0 ? 'none' : filter.ssdSataCount[0]}
-				{:else}
-					{filter.ssdSataCount[0]} – {filter.ssdSataCount[1]}
+		<li class="border-l-2 border-gray-200 pl-3 dark:border-gray-600">
+			<div class="space-y-3">
+				<button
+					type="button"
+					class="flex w-full items-center justify-between text-left"
+					onclick={() => (sataCollapsed = !sataCollapsed)}
+				>
+					<h3 class="text-sm font-semibold text-gray-700 dark:text-gray-200">SSDs (SATA)</h3>
+					<FontAwesomeIcon
+						icon={sataCollapsed ? faChevronDown : faChevronUp}
+						class="h-3 w-3 text-gray-500"
+					/>
+				</button>
+				{#if !sataCollapsed}
+					<div class="flex justify-between">
+						<Label class="text-sm">Devices</Label>
+						<span class="ml-2 text-right dark:text-gray-400">
+							{#if filter.ssdSataCount[0] === filter.ssdSataCount[1]}
+								{filter.ssdSataCount[0] === 0 ? 'none' : filter.ssdSataCount[0]}
+							{:else}
+								{filter.ssdSataCount[0]} – {filter.ssdSataCount[1]}
+							{/if}
+						</span>
+					</div>
+					<RangeSlider
+						bind:values={filter.ssdSataCount}
+						min={0}
+						max={4}
+						hoverable={false}
+						{springValues}
+						pips
+						range
+						pushy
+						on:change={() => {
+							filter = { ...filter };
+						}}
+					/>
+					<div class="flex justify-between">
+						<Label class="text-sm"
+							>{filter.ssdSataSizeMode === 'total' ? 'Total Size' : 'Size/Disk'}</Label
+						>
+						<span class="ml-2 text-right dark:text-gray-400">
+							{#if ssdSataSizeLower === ssdSataSizeUpper}
+								{ssdSataSizeLower}
+							{:else}
+								{ssdSataSizeLower} – {ssdSataSizeUpper}
+							{/if}
+						</span>
+					</div>
+					<RangeSlider
+						bind:values={filter.ssdSataInternalSize}
+						min={0}
+						max={sataSizeMax}
+						hoverable={false}
+						{springValues}
+						pips
+						range
+						pushy
+						on:change={() => {
+							filter = { ...filter };
+						}}
+					/>
+					<div class="flex items-center justify-between">
+						<Label class="text-sm">Filter by</Label>
+						<ButtonGroup size="sm">
+							<Button
+								size="xs"
+								onclick={() => {
+									filter = { ...filter, ssdSataSizeMode: 'per-disk' };
+								}}
+								checked={filter.ssdSataSizeMode !== 'total'}>per disk</Button
+							>
+							<Button
+								size="xs"
+								onclick={() => {
+									filter = { ...filter, ssdSataSizeMode: 'total' };
+								}}
+								checked={filter.ssdSataSizeMode === 'total'}>total</Button
+							>
+						</ButtonGroup>
+					</div>
 				{/if}
-			</span>
-		</li>
-		<li>
-			<RangeSlider
-				bind:values={filter.ssdSataCount}
-				min={0}
-				max={4}
-				hoverable={false}
-				{springValues}
-				pips
-				range
-				pushy
-				on:change={(e) => {
-					console.log('SSD SATA count slider changed:', e.detail);
-					// Force a filter update by creating a new object
-					filter = { ...filter };
-				}}
-			/>
-		</li>
-		<li class="flex justify-between">
-			<Label class="text-sm">Size</Label>
-			<span class="ml-2 text-right dark:text-gray-400">
-				{#if ssdSataSizeLower === ssdSataSizeUpper}
-					{ssdSataSizeLower}
-				{:else}
-					{ssdSataSizeLower} – {ssdSataSizeUpper}
-				{/if}
-			</span>
-		</li>
-		<li>
-			<RangeSlider
-				bind:values={filter.ssdSataInternalSize}
-				min={0}
-				max={14}
-				hoverable={false}
-				{springValues}
-				pips
-				range
-				pushy
-				on:change={(e) => {
-					console.log('SSD SATA size slider changed:', e.detail);
-					// Force a filter update by creating a new object
-					filter = { ...filter };
-				}}
-			/>
+			</div>
 		</li>
 
 		<!-- HDD Filters -->
-		<li>
-			<h3 class="dark:text-white">HDDs</h3>
-		</li>
-		<li class="flex justify-between">
-			<Label class="text-sm">Devices</Label>
-			<span class="ml-2 text-right dark:text-gray-400">
-				{#if filter.hddCount[0] === filter.hddCount[1]}
-					{filter.hddCount[0] === 0 ? 'none' : filter.hddCount[0]}
-				{:else}
-					{filter.hddCount[0]} – {filter.hddCount[1]}
+		<li class="border-l-2 border-gray-200 pl-3 dark:border-gray-600">
+			<div class="space-y-3">
+				<button
+					type="button"
+					class="flex w-full items-center justify-between text-left"
+					onclick={() => (hddCollapsed = !hddCollapsed)}
+				>
+					<h3 class="text-sm font-semibold text-gray-700 dark:text-gray-200">HDDs</h3>
+					<FontAwesomeIcon
+						icon={hddCollapsed ? faChevronDown : faChevronUp}
+						class="h-3 w-3 text-gray-500"
+					/>
+				</button>
+				{#if !hddCollapsed}
+					<div class="flex justify-between">
+						<Label class="text-sm">Devices</Label>
+						<span class="ml-2 text-right dark:text-gray-400">
+							{#if filter.hddCount[0] === filter.hddCount[1]}
+								{filter.hddCount[0] === 0 ? 'none' : filter.hddCount[0]}
+							{:else}
+								{filter.hddCount[0]} – {filter.hddCount[1]}
+							{/if}
+						</span>
+					</div>
+					<RangeSlider
+						bind:values={filter.hddCount}
+						min={0}
+						max={15}
+						hoverable={false}
+						{springValues}
+						pips
+						range
+						pushy
+						on:change={() => {
+							filter = { ...filter };
+						}}
+					/>
+					<div class="flex justify-between">
+						<Label class="text-sm"
+							>{filter.hddSizeMode === 'total' ? 'Total Size' : 'Size/Disk'}</Label
+						>
+						<span class="ml-2 text-right dark:text-gray-400">
+							{#if hddSizeLower === hddSizeUpper}
+								{hddSizeLower}
+							{:else}
+								{hddSizeLower} – {hddSizeUpper}
+							{/if}
+						</span>
+					</div>
+					<RangeSlider
+						bind:values={filter.hddInternalSize}
+						min={4}
+						max={hddSizeMax}
+						hoverable={false}
+						{springValues}
+						pips
+						range
+						pushy
+						on:change={() => {
+							filter = { ...filter };
+						}}
+					/>
+					<div class="flex items-center justify-between">
+						<Label class="text-sm">Filter by</Label>
+						<ButtonGroup size="sm">
+							<Button
+								size="xs"
+								onclick={() => {
+									filter = { ...filter, hddSizeMode: 'per-disk' };
+								}}
+								checked={filter.hddSizeMode !== 'total'}>per disk</Button
+							>
+							<Button
+								size="xs"
+								onclick={() => {
+									filter = { ...filter, hddSizeMode: 'total' };
+								}}
+								checked={filter.hddSizeMode === 'total'}>total</Button
+							>
+						</ButtonGroup>
+					</div>
 				{/if}
-			</span>
-		</li>
-		<li>
-			<RangeSlider
-				bind:values={filter.hddCount}
-				min={0}
-				max={15}
-				hoverable={false}
-				{springValues}
-				pips
-				range
-				pushy
-				on:change={(e) => {
-					console.log('HDD count slider changed:', e.detail);
-					// Force a filter update by creating a new object
-					filter = { ...filter };
-				}}
-			/>
-		</li>
-		<li class="flex justify-between">
-			<Label class="text-sm">HDD Size</Label>
-			<span class="ml-2 text-right dark:text-gray-400">
-				{#if hddSizeLower === hddSizeUpper}
-					{hddSizeLower}
-				{:else}
-					{hddSizeLower} – {hddSizeUpper}
-				{/if}
-			</span>
-		</li>
-		<li>
-			<RangeSlider
-				bind:values={filter.hddInternalSize}
-				min={4}
-				max={44}
-				hoverable={false}
-				{springValues}
-				pips
-				range
-				pushy
-				on:change={(e) => {
-					console.log('HDD size slider changed:', e.detail);
-					// Force a filter update by creating a new object
-					filter = { ...filter };
-				}}
-			/>
+			</div>
 		</li>
 
 		<!-- Extras Filters -->
 		<li>
-			<h2 class="dark:text-white">
-				<FontAwesomeIcon class="me-2 h-4 w-4" icon={faTags} />Extras
-			</h2>
+			<button
+				type="button"
+				class="flex w-full items-center justify-between text-left"
+				onclick={() => (extrasCollapsed = !extrasCollapsed)}
+			>
+				<h2 class="text-base font-semibold dark:text-white">
+					<FontAwesomeIcon class="me-2 h-4 w-4" icon={faTags} />Extras
+				</h2>
+				<FontAwesomeIcon
+					icon={extrasCollapsed ? faChevronDown : faChevronUp}
+					class="h-3 w-3 text-gray-500"
+				/>
+			</button>
 		</li>
-		<!-- Intel NIC -->
-		<li>
-			<div class="flex items-center justify-between">
-				<Label class="text-sm">Intel NIC</Label>
-				<div>
-					<ButtonGroup class="flex">
+		{#if !extrasCollapsed}
+			<!-- Intel NIC -->
+			<li>
+				<div class="flex items-center justify-between">
+					<Label class="text-sm">Intel NIC</Label>
+					<ButtonGroup size="sm">
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('INIC button clicked: true');
 								filter = { ...filter, extrasINIC: true };
 							}}
 							checked={filter.extrasINIC === true}>yes</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('INIC button clicked: false');
 								filter = { ...filter, extrasINIC: false };
 							}}
 							checked={filter.extrasINIC === false}>no</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('INIC button clicked: null');
 								filter = { ...filter, extrasINIC: null };
 							}}
 							checked={filter.extrasINIC === null}>any</Button
 						>
 					</ButtonGroup>
 				</div>
-			</div>
-		</li>
-		<!-- Hardware RAID -->
-		<li>
-			<div class="flex items-center justify-between">
-				<Label class="text-sm">Hardware RAID</Label>
-				<div>
-					<ButtonGroup class="flex">
+			</li>
+			<!-- Hardware RAID -->
+			<li>
+				<div class="flex items-center justify-between">
+					<Label class="text-sm">Hardware RAID</Label>
+					<ButtonGroup size="sm">
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('HWR button clicked: true');
 								filter = { ...filter, extrasHWR: true };
 							}}
 							checked={filter.extrasHWR === true}>yes</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('HWR button clicked: false');
 								filter = { ...filter, extrasHWR: false };
 							}}
 							checked={filter.extrasHWR === false}>no</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('HWR button clicked: null');
 								filter = { ...filter, extrasHWR: null };
 							}}
 							checked={filter.extrasHWR === null}>any</Button
 						>
 					</ButtonGroup>
 				</div>
-			</div>
-		</li>
-		<!-- GPU -->
-		<li>
-			<div class="flex items-center justify-between">
-				<Label class="text-sm">GPU</Label>
-				<div>
-					<ButtonGroup class="flex">
+			</li>
+			<!-- GPU -->
+			<li>
+				<div class="flex items-center justify-between">
+					<Label class="text-sm">GPU</Label>
+					<ButtonGroup size="sm">
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('GPU button clicked: true');
 								filter = { ...filter, extrasGPU: true };
 							}}
 							checked={filter.extrasGPU === true}>yes</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('GPU button clicked: false');
 								filter = { ...filter, extrasGPU: false };
 							}}
 							checked={filter.extrasGPU === false}>no</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('GPU button clicked: null');
 								filter = { ...filter, extrasGPU: null };
 							}}
 							checked={filter.extrasGPU === null}>any</Button
 						>
 					</ButtonGroup>
 				</div>
-			</div>
-		</li>
-		<!-- Redundant Power Supply -->
-		<li>
-			<div class="flex items-center justify-between">
-				<Label class="text-sm">Redundant Power Supply</Label>
-				<div>
-					<ButtonGroup class="flex">
+			</li>
+			<!-- Redundant Power Supply -->
+			<li>
+				<div class="flex items-center justify-between">
+					<Label class="text-sm">Redundant PSU</Label>
+					<ButtonGroup size="sm">
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('RPS button clicked: true');
 								filter = { ...filter, extrasRPS: true };
 							}}
 							checked={filter.extrasRPS === true}>yes</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('RPS button clicked: false');
 								filter = { ...filter, extrasRPS: false };
 							}}
 							checked={filter.extrasRPS === false}>no</Button
 						>
 						<Button
-							size="sm"
+							size="xs"
 							onclick={() => {
-								console.log('RPS button clicked: null');
 								filter = { ...filter, extrasRPS: null };
 							}}
 							checked={filter.extrasRPS === null}>any</Button
 						>
 					</ButtonGroup>
 				</div>
-			</div>
-		</li>
+			</li>
+		{/if}
 		<!-- Recently Seen -->
 		<li>
-			<div class="my-3">
+			<div class="flex items-center justify-between">
+				<Label class="text-sm">Recently Seen</Label>
 				<Toggle
 					size="small"
 					checked={filter.recentlySeen}
 					onchange={(e: Event) => {
 						const target = e.target as HTMLInputElement;
-						console.log('Recently Seen toggle changed:', target.checked);
 						filter = { ...filter, recentlySeen: target.checked };
-					}}>Recently Seen</Toggle
-				>
+					}}
+				/>
 			</div>
 		</li>
 	</ul>
@@ -741,17 +1059,12 @@
 
 <style>
 	:root {
-		--tw-primary-600: theme('colors.primary.600');
-		--tw-primary-400: theme('colors.primary.400');
-	}
-
-	:root {
-		--range-handle: var(--tw-primary-600);
-		--range-range: var(--tw-primary-600);
-		--range-range-inactive: var(--tw-primary-400);
+		--range-handle: var(--color-primary-600);
+		--range-range: var(--color-primary-600);
+		--range-range-inactive: var(--color-primary-400);
 		--range-slider: rgb(237, 237, 237); /* Default light mode: light gray */
-		--range-handle-inactive: var(--tw-primary-600);
-		--range-handle-focus: var(--tw-primary-600);
+		--range-handle-inactive: var(--color-primary-600);
+		--range-handle-focus: var(--color-primary-600);
 	}
 
 	:root.dark {

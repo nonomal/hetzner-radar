@@ -1,9 +1,30 @@
-export function debounce(fn: unknown, delay: number) {
-  let timeoutID: number;
-  return function (...args: unknown) {
-    clearTimeout(timeoutID);
-    timeoutID = setTimeout(() => fn(...args), timeoutID ? delay : 0) as any;
+export function debounce<T extends (...args: never[]) => void>(
+  fn: T,
+  delay: number,
+) {
+  let timeoutID: ReturnType<typeof setTimeout> | null = null;
+
+  return (...args: Parameters<T>) => {
+    if (timeoutID) {
+      clearTimeout(timeoutID);
+    }
+    timeoutID = setTimeout(() => fn(...args), timeoutID ? delay : 0);
   };
+}
+
+// Serialize a value for embedding in a JSON-LD <script> block, escaping "<"
+// so the payload cannot break out of the script element.
+export function jsonLdSafe(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, "\\u003c");
+}
+
+// Format a GB value for display, switching to TB at 1000 GB.
+export function formatStorageSize(gb: number): string {
+  if (gb >= 1000) {
+    const tb = gb / 1000;
+    return `${tb % 1 === 0 ? tb.toFixed(0) : tb.toFixed(1)} TB`;
+  }
+  return `${gb} GB`;
 }
 
 export function formatRelativeTime(
@@ -31,8 +52,8 @@ export function formatRelativeTime(
     } else {
       return date.toLocaleDateString();
     }
-  } catch {
-    console.error("Error formatting relative time:", e);
+  } catch (error) {
+    console.error("Error formatting relative time:", error);
     return "Invalid Date";
   }
 }

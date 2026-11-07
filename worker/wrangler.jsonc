@@ -24,6 +24,9 @@
 			"tag": "v2",
 		},
 	],
+	// Cloudflare Email Sending. Senders are pinned; recipients are
+	// deliberately unrestricted so alert mail reaches any user.
+	"send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@radar.iodev.org", "mail@radar.iodev.org"] }],
 	"durable_objects": {
 		"bindings": [
 			{
@@ -38,6 +41,22 @@
 	},
 	"observability": {
 		"enabled": true,
+		"head_sampling_rate": 1,
+		"redact_query_string": false,
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1,
+			"invocation_logs": true,
+			"persist": true,
+		},
+		"traces": {
+			"enabled": true,
+			"head_sampling_rate": 1,
+			"persist": true,
+		},
+		"issue_detection": {
+			"enabled": false,
+		},
 	},
 	"analytics_engine_datasets": [
 		{
@@ -49,7 +68,7 @@
 		"FETCH_INTERVAL_MS": "60000",
 		"MAIN_APP_URL": "https://radar.iodev.org",
 		"AUCTION_IMPORT_INTERVAL_MS": "300000", // 5 minutes
-		"HETZNER_AUCTION_API_URL": "https://www.hetzner.com/_resources/app/data/app/live_data_sb_EUR.json",
+		"HETZNER_AUCTION_API_URL": "https://www.hetzner.com/_resources/app/data/app/live_data_sb.json",
 	},
 	"d1_databases": [
 		{
@@ -57,6 +76,17 @@
 			"database_name": "DB",
 			"database_id": "1138185b-a1aa-4d0b-96f8-7e1388b91a2a",
 			"preview_database_id": "31a2a0e5-80cf-4a2c-a338-e1ad04aaa61f",
+		},
+	],
+	/**
+	 * Auction snapshot for the public MCP server. Written here after each
+	 * import; read by the SvelteKit app's /mcp endpoint so MCP reads never
+	 * touch D1.
+	 */
+	"kv_namespaces": [
+		{
+			"binding": "SNAPSHOT",
+			"id": "aa8acd635f004b6fa19b2037bf6fc4f1",
 		},
 	],
 	/**
@@ -81,7 +111,6 @@
 	 *
 	 * Required secrets (set via `wrangler secret put`):
 	 * - HETZNER_API_TOKEN: Token for Hetzner Cloud API access
-	 * - FORWARDEMAIL_API_KEY: API key for ForwardEmail service (alert notifications)
 	 */
 	/**
 	 * Static Assets

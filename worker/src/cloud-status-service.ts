@@ -13,11 +13,29 @@ interface HetznerServerType {
 	disk: number;
 	storage_type: 'local' | 'network';
 	cpu_type: 'shared' | 'dedicated';
+	category: string;
 	architecture: string;
 	deprecation: {
 		unavailable_after: string;
 		announced: string;
 	} | null;
+	locations: HetznerServerTypeLocation[];
+}
+
+interface HetznerPaginationMeta {
+	page: number;
+	per_page: number;
+	previous_page: number | null;
+	next_page: number | null;
+	last_page: number;
+	total_entries: number;
+}
+
+interface HetznerPaginatedResponse<T> {
+	[key: string]: T[] | unknown;
+	meta?: {
+		pagination?: HetznerPaginationMeta;
+	};
 }
 
 interface HetznerLocation {
@@ -31,16 +49,26 @@ interface HetznerLocation {
 	longitude: number;
 }
 
-interface HetznerDatacenter {
+/**
+ * Per-location availability of a server type, from `GET /v1/server_types`.
+ *
+ * `available` is Hetzner's current answer to "can this type be created here
+ * right now". Their wording is deliberately hedged — "only an indicator whether
+ * resources are currently available and is no guarantee" — so treat it as the
+ * best signal on offer, not a promise that an order will succeed.
+ *
+ * A location appearing in this list is what "supported" now means: the
+ * deprecated `datacenter.server_types.supported` has no direct successor.
+ */
+interface HetznerServerTypeLocation {
 	id: number;
 	name: string;
-	description: string;
-	location: HetznerLocation;
-	server_types: {
-		supported: number[];
-		available: number[];
-		available_for_migration: number[];
-	};
+	available: boolean;
+	recommended: boolean;
+	deprecation: {
+		unavailable_after: string;
+		announced: string;
+	} | null;
 }
 
 export interface LocationInfo {
@@ -61,7 +89,10 @@ export interface ServerTypeInfo {
 	disk: number;
 	cpu_type: 'shared' | 'dedicated';
 	architecture: string;
+	category: string;
+	storageType: 'local' | 'network';
 	isDeprecated: boolean;
+	deprecated: boolean;
 }
 
 export type AvailabilityMatrix = Record<number, number[]>;
@@ -87,6 +118,16 @@ export interface AvailabilityChange {
 }
 
 const HETZNER_API_BASE = 'https://api.hetzner.cloud/v1';
+
+/**
+ * Bumped whenever the availability source or algorithm changes shape (e.g.
+ * the `datacenter.server_types` -> `server_type.locations` migration). A
+ * mismatch on the stored version means `previousAvailability` was computed
+ * by different logic than the current run, so it is not a meaningful basis
+ * for change detection — diffing against it would report the algorithm
+ * switch itself as real availability changes.
+ */
+const AVAILABILITY_ALGORITHM_VERSION = 2;
 
 export class CloudStatusService {
 	private apiToken: string;
@@ -134,25 +175,37 @@ export class CloudStatusService {
 
 		try {
 			console.log(`[CloudStatusService ${this.doId}] Fetching server types...`);
-			const serverTypesResponse = await fetch(`${HETZNER_API_BASE}/server_types`, { headers });
-			if (!serverTypesResponse.ok) {
-				throw new Error(`Failed to fetch server types: ${serverTypesResponse.status} ${await serverTypesResponse.text()}`);
-			}
-			const serverTypesData = (await serverTypesResponse.json()) as { server_types: HetznerServerType[] };
-			console.log(`[CloudStatusService ${this.doId}] Fetched ${serverTypesData.server_types.length} server types.`);
+			const serverTypes = await this.fetchPaginatedResource<HetznerServerType>({
+				path: 'server_types',
+				dataKey: 'server_types',
+				headers,
+				resourceName: 'server types',
+			});
+			console.log(`[CloudStatusService ${this.doId}] Fetched ${serverTypes.length} server types.`);
+			console.log(
+				`[CloudStatusService ${this.doId}] Server type preview: ${serverTypes
+					.slice(0, 20)
+					.map((st) => `${st.name}(${st.category || 'unknown'})`)
+					.join(', ')}`,
+			);
 
-			console.log(`[CloudStatusService ${this.doId}] Fetching datacenters...`);
-			const datacentersResponse = await fetch(`${HETZNER_API_BASE}/datacenters?per_page=50`, { headers });
-			if (!datacentersResponse.ok) {
-				throw new Error(`Failed to fetch datacenters: ${datacentersResponse.status} ${await datacentersResponse.text()}`);
-			}
-			const datacentersData = (await datacentersResponse.json()) as { datacenters: HetznerDatacenter[] };
-			console.log(`[CloudStatusService ${this.doId}] Fetched ${datacentersData.datacenters.length} datacenters.`);
+			console.log(`[CloudStatusService ${this.doId}] Fetching locations...`);
+			const locations = await this.fetchPaginatedResource<HetznerLocation>({
+				path: 'locations',
+				dataKey: 'locations',
+				headers,
+				resourceName: 'locations',
+			});
+			console.log(`[CloudStatusService ${this.doId}] Fetched ${locations.length} locations.`);
 
-			const processedData = this.processCloudData(serverTypesData.server_types, datacentersData.datacenters);
+			const processedData = this.processCloudData(serverTypes, locations);
 
-			// Get previous availability for change detection
-			const previousAvailability = await this.storage.get<AvailabilityMatrix>('availability');
+			// Get previous availability for change detection, along with the
+			// algorithm version it was computed under.
+			const [previousAvailability, previousAlgorithmVersion] = await Promise.all([
+				this.storage.get<AvailabilityMatrix>('availability'),
+				this.storage.get<number>('availabilityAlgorithmVersion'),
+			]);
 
 			// Update last seen availability timestamps
 			const updatedLastSeen = await this.updateLastSeenTimestamps(processedData.availability);
@@ -166,12 +219,17 @@ export class CloudStatusService {
 				supported: processedData.supported,
 				lastUpdated: updateTimestamp,
 				lastSeenAvailable: updatedLastSeen,
+				availabilityAlgorithmVersion: AVAILABILITY_ALGORITHM_VERSION,
 			});
 
-			// Return changes for handling by the main class
-			const changes = previousAvailability
-				? this.detectChanges(previousAvailability, processedData.availability, processedData.serverTypes, processedData.locations)
-				: [];
+			// Return changes for handling by the main class. Skip detection across
+			// an algorithm version change: the stored `previousAvailability` was
+			// computed differently and diffing against it would surface the
+			// migration itself as availability changes.
+			const changes =
+				previousAvailability && previousAlgorithmVersion === AVAILABILITY_ALGORITHM_VERSION
+					? this.detectChanges(previousAvailability, processedData.availability, processedData.serverTypes, processedData.locations)
+					: [];
 
 			console.log(`[CloudStatusService ${this.doId}] Data stored successfully at ${updateTimestamp}.`);
 			return changes;
@@ -181,7 +239,62 @@ export class CloudStatusService {
 		}
 	}
 
-	private processCloudData(serverTypes: HetznerServerType[], datacenters: HetznerDatacenter[]) {
+	private async fetchPaginatedResource<T>({
+		path,
+		dataKey,
+		headers,
+		resourceName,
+	}: {
+		path: string;
+		dataKey: string;
+		headers: Record<string, string>;
+		resourceName: string;
+	}): Promise<T[]> {
+		const results: T[] = [];
+		let page = 1;
+		const perPage = 50;
+
+		while (true) {
+			const url = new URL(`${HETZNER_API_BASE}/${path}`);
+			url.searchParams.set('page', page.toString());
+			url.searchParams.set('per_page', perPage.toString());
+
+			const response = await fetch(url.toString(), { headers });
+			if (!response.ok) {
+				throw new Error(`Failed to fetch ${resourceName}: ${response.status} ${await response.text()}`);
+			}
+
+			const data = (await response.json()) as HetznerPaginatedResponse<T>;
+			const items = data[dataKey];
+			if (!Array.isArray(items)) {
+				throw new Error(`Invalid ${resourceName} response: missing ${dataKey} array`);
+			}
+
+			results.push(...(items as T[]));
+
+			const nextPage = data.meta?.pagination?.next_page;
+			if (!nextPage || nextPage === page) {
+				break;
+			}
+
+			page = nextPage;
+		}
+
+		return results;
+	}
+
+	/**
+	 * Fold `/v1/server_types` and `/v1/locations` into the location-keyed
+	 * matrices the app renders.
+	 *
+	 * Availability is read from `server_type.locations[]`, which is Hetzner's
+	 * supported source since they deprecated `datacenter.server_types` on
+	 * 2026-04-01 — along with the guarantee that it stays accurate. It had
+	 * drifted: as of 2026-08-22 the deprecated field claimed every CAX type was
+	 * available in fsn1/nbg1/hel1 while `server_types` correctly reported all
+	 * twelve pairs unavailable, and it omitted cpx12 from `supported` entirely.
+	 */
+	private processCloudData(serverTypes: HetznerServerType[], locations: HetznerLocation[]) {
 		const processedServerTypes: ServerTypeInfo[] = serverTypes.map((st) => ({
 			id: st.id,
 			name: st.name,
@@ -191,42 +304,65 @@ export class CloudStatusService {
 			disk: st.disk,
 			cpu_type: st.cpu_type,
 			architecture: st.architecture,
+			category: st.category,
+			storageType: st.storage_type,
 			isDeprecated: st.deprecation !== null,
+			deprecated: st.deprecation !== null,
 		}));
 		processedServerTypes.sort((a, b) => a.name.localeCompare(b.name));
 
+		// Dedup by id: fetchPaginatedResource concatenates pages verbatim, so a
+		// location shifting across a page boundary between two page requests
+		// would otherwise produce a duplicate id, which breaks Svelte's keyed
+		// `{#each ... (location.id)}` blocks on the cloud-status page.
 		const processedLocationsMap = new Map<number, LocationInfo>();
-		const processedAvailability: AvailabilityMatrix = {};
-		const processedSupported: SupportMatrix = {};
-
-		for (const dc of datacenters) {
-			const locId = dc.location.id;
-
-			if (!processedLocationsMap.has(locId)) {
-				processedLocationsMap.set(locId, {
-					id: locId,
-					name: dc.location.name,
-					city: dc.location.city,
-					country: dc.location.country,
-					latitude: dc.location.latitude,
-					longitude: dc.location.longitude,
-				});
-			}
-
-			if (!processedAvailability[locId]) processedAvailability[locId] = [];
-			if (!processedSupported[locId]) processedSupported[locId] = [];
-
-			const currentAvailable = new Set(processedAvailability[locId]);
-			dc.server_types.available.forEach((serverId) => currentAvailable.add(serverId));
-			processedAvailability[locId] = Array.from(currentAvailable).sort((a, b) => a - b);
-
-			const currentSupported = new Set(processedSupported[locId]);
-			dc.server_types.supported.forEach((serverId) => currentSupported.add(serverId));
-			processedSupported[locId] = Array.from(currentSupported).sort((a, b) => a - b);
+		for (const loc of locations) {
+			processedLocationsMap.set(loc.id, {
+				id: loc.id,
+				name: loc.name,
+				city: loc.city,
+				country: loc.country,
+				latitude: loc.latitude,
+				longitude: loc.longitude,
+			});
 		}
-
 		const processedLocations: LocationInfo[] = Array.from(processedLocationsMap.values());
 		processedLocations.sort((a, b) => a.name.localeCompare(b.name));
+
+		// Seed every known location so one offering nothing still renders as an
+		// empty column rather than disappearing from the grid.
+		const availableIds = new Map<number, Set<number>>();
+		const supportedIds = new Map<number, Set<number>>();
+		for (const loc of processedLocations) {
+			availableIds.set(loc.id, new Set());
+			supportedIds.set(loc.id, new Set());
+		}
+
+		for (const st of serverTypes) {
+			for (const loc of st.locations ?? []) {
+				// Keyed off the locations endpoint, so a type naming a location it did
+				// not return has nowhere to record it. That should not happen — log it
+				// so a real disagreement between the two endpoints is visible instead
+				// of silently vanishing from both matrices.
+				if (!supportedIds.has(loc.id)) {
+					console.warn(
+						`[CloudStatusService ${this.doId}] Server type ${st.name} (${st.id}) references location ${loc.name} (${loc.id}), which was not returned by /v1/locations. Skipping this pairing.`,
+					);
+					continue;
+				}
+				supportedIds.get(loc.id)!.add(st.id);
+				if (loc.available) availableIds.get(loc.id)!.add(st.id);
+			}
+		}
+
+		const processedAvailability: AvailabilityMatrix = {};
+		const processedSupported: SupportMatrix = {};
+		for (const [locId, ids] of availableIds) {
+			processedAvailability[locId] = Array.from(ids).sort((a, b) => a - b);
+		}
+		for (const [locId, ids] of supportedIds) {
+			processedSupported[locId] = Array.from(ids).sort((a, b) => a - b);
+		}
 
 		return {
 			serverTypes: processedServerTypes,
